@@ -1,6 +1,6 @@
 # looder
 
-Windows x64 loader. Decrypts an RC4 blob embedded in the binary and runs it. Written to evaluate a custom EDR — the goal was to strip every signal that fires unconditionally on any direct-syscall loader, not to be a generic framework.
+Windows x64 loader. Decrypts an RC4 blob embedded in the binary and runs it. Written to evaluate a custom EDR - the goal was to strip every signal that fires unconditionally on any direct-syscall loader, not to be a generic framework.
 
 Single source file, no imports, no CRT.
 
@@ -56,30 +56,27 @@ The kernel layer. `ProcessInstrumentationCallback` fires on every syscall regard
 
 ## Payload
 
-The embedded blob is RC4 with the static `MAIN_KEY` in `looder.c`. To use your own payload:
+The embedded blob is RC4 with the static `MAIN_KEY` in `looder.c`. Use `tools/encrypt_shellcode.py` to produce a linkable `.c` file from a raw `.bin`:
 
-```python
-import struct
-
-KEY = bytes([0xde,0xad,0xbe,0xef,0xca,0xfe,0xba,0xbe,
-             0x13,0x37,0x42,0x42,0x99,0x88,0x77,0x66])
-
-def rc4(key, data):
-    S = list(range(256)); j = 0
-    for i in range(256):
-        j = (j + S[i] + key[i % len(key)]) & 0xFF
-        S[i], S[j] = S[j], S[i]
-    out = bytearray(); i = j = 0
-    for b in data:
-        i = (i+1)&0xFF; j = (j+S[i])&0xFF; S[i],S[j]=S[j],S[i]
-        out.append(b ^ S[(S[i]+S[j])&0xFF])
-    return bytes(out)
-
-blob = rc4(KEY, open("payload.bin","rb").read())
-print('"%s"' % "".join("\\x%02x" % b for b in blob))
+```bash
+python3 tools/encrypt_shellcode.py payload.bin
+# writes payload.c  (defines encrypted_shellcode[] and encrypted_shellcode_len)
 ```
 
-Paste the output into the `encrypted_shellcode[]` array at the bottom of `looder.c` and update `encrypted_shellcode_len`.
+Then compile it alongside `looder.c`:
+
+```bash
+x86_64-w64-mingw32-gcc -O2 -s -fno-builtin -fno-stack-protector \
+    -DLOADER_NO_CRT -nostdlib -e mainCRTStartup \
+    -o looder.exe src/looder.c payload.c
+```
+
+Options:
+
+| flag | effect |
+|---|---|
+| `-o PATH` | output path (default: `<input>.c`) |
+| `-k HEX` | 16-byte RC4 key as hex (default: `MAIN_KEY` from `looder.c`) |
 
 The payload area is `0x2000` bytes. Adjust `PAYLOAD_AREA_SIZE` in `looder.c` for larger payloads (must stay a multiple of the page size).
 
