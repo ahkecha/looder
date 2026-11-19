@@ -2,7 +2,6 @@
 
 Windows x64 loader. Decrypts an RC4 blob embedded in the binary and runs it. Written to evaluate a custom EDR — the goal was to strip every signal that fires unconditionally on any direct-syscall loader, not to be a generic framework.
 
-Single source file (`src/looder.c`), no imports, no CRT.
 
 ```
 make            # looder.exe  (~24 KB, 0 DLL imports)
