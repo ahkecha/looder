@@ -106,6 +106,20 @@ static int rva_ok(DWORD rva, DWORD size, DWORD image_size)
     return 1;
 }
 
+/*
+ * str_bounded — return 1 if the C string starting at s contains a NUL byte
+ * before reaching image_end.  Prevents hash_api() from reading past the
+ * mapped image on a malformed PE.
+ */
+static int str_bounded(const u8 *s, const u8 *image_end)
+{
+    while (s < image_end) {
+        if (*s == '\0') return 1;
+        s++;
+    }
+    return 0;
+}
+
 ptr resolve_function(ptr mod, DWORD fn_hash)
 {
     MY_DOS_HEADER       *dos;
@@ -115,6 +129,7 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
     DWORD                dir_start, dir_size, dir_end;
     DWORD               *fa, *fn_names;
     u16                 *fo;
+    const u8            *image_end;
     DWORD                i;
 
     if (!mod) return 0;
@@ -131,24 +146,38 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
 
     image_size = nt->OptionalHeader.SizeOfImage;
     if (!image_size) return 0;
+    image_end  = (const u8 *)mod + image_size;
+
+    /* NT headers must fit within the image */
+    {
+        DWORD nt_end = (DWORD)dos->e_lfanew + (DWORD)sizeof(MY_NT_HEADERS);
+        if (nt_end < (DWORD)dos->e_lfanew || nt_end > image_size) return 0;
+    }
 
     dir_start = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
     dir_size  = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size;
     if (!dir_start) return 0;
-    /* Check export directory fits inside the image (guards against overflow too) */
+    /* Check export directory fits inside the image and is large enough */
     if (!rva_ok(dir_start, dir_size, image_size)) return 0;
+    if (dir_size < (DWORD)sizeof(MY_EXPORT_DIRECTORY)) return 0;
     dir_end = dir_start + dir_size;
 
     ed = (MY_EXPORT_DIRECTORY *)((u8 *)mod + dir_start);
     if (!ed->NumberOfNames || !ed->AddressOfNames) return 0;
 
-    /* Validate the three export arrays fit inside the image */
-    if (!rva_ok(ed->AddressOfFunctions,
-                ed->NumberOfFunctions * (DWORD)sizeof(DWORD), image_size)) return 0;
-    if (!rva_ok(ed->AddressOfNames,
-                ed->NumberOfNames * (DWORD)sizeof(DWORD), image_size)) return 0;
-    if (!rva_ok(ed->AddressOfNameOrdinals,
-                ed->NumberOfNames * (DWORD)sizeof(u16), image_size)) return 0;
+    /*
+     * Validate the three export arrays fit inside the image.
+     * Division-based: avoids the 32-bit overflow in (count * sizeof(elem)).
+     * We first check the starting RVA, then that count <= remaining / elem_size.
+     */
+    if (ed->AddressOfFunctions >= image_size) return 0;
+    if (ed->NumberOfFunctions > (image_size - ed->AddressOfFunctions) / (DWORD)sizeof(DWORD)) return 0;
+
+    if (ed->AddressOfNames >= image_size) return 0;
+    if (ed->NumberOfNames > (image_size - ed->AddressOfNames) / (DWORD)sizeof(DWORD)) return 0;
+
+    if (ed->AddressOfNameOrdinals >= image_size) return 0;
+    if (ed->NumberOfNames > (image_size - ed->AddressOfNameOrdinals) / (DWORD)sizeof(u16)) return 0;
 
     fa       = (DWORD *)((u8 *)mod + ed->AddressOfFunctions);
     fn_names = (DWORD *)((u8 *)mod + ed->AddressOfNames);
@@ -159,9 +188,10 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
         DWORD        rva;
         u16          ord;
 
-        /* Validate name RVA before dereferencing */
+        /* Validate name RVA and that string terminates within the image */
         if (!rva_ok(fn_names[i], 1, image_size)) continue;
         name = (const char *)((u8 *)mod + fn_names[i]);
+        if (!str_bounded((const u8 *)name, image_end)) continue;
         if (hash_api(name) != fn_hash) continue;
 
         /* Validate ordinal index against NumberOfFunctions */
@@ -186,10 +216,12 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
 
             if (!rva_ok(rva, 1, image_size)) return 0;
             fwd = (const char *)((u8 *)mod + rva);
+            /* forwarded string must terminate within the image */
+            if (!str_bounded((const u8 *)fwd, image_end)) return 0;
             dot = fwd;
 
-            while (*dot && *dot != '.') dot++;
-            if (!*dot) return 0;
+            while (dot < (const char *)image_end && *dot && *dot != '.') dot++;
+            if (dot >= (const char *)image_end || !*dot) return 0;
 
             /* leaf: everything before the dot */
             while (fwd[k] && fwd[k] != '.' && k < 67) {
