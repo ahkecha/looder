@@ -3,16 +3,19 @@
 encrypt_shellcode.py — RC4-encrypt a raw shellcode .bin for looder.
 
 Produces a .c file that defines encrypted_shellcode[] and
-encrypted_shellcode_len, satisfying the extern declarations in main.c.
+encrypted_shellcode_len, satisfying the extern declarations in src/looder.c.
 
 Usage:
     python3 tools/encrypt_shellcode.py <input.bin> [-o output.c] [-k KEY_HEX]
 
     -o  output path (default: <input>.c)
-    -k  RC4 key as a hex string (default: MAIN_KEY from main.c)
+    -k  RC4 key as 32 hex chars (default: MAIN_KEY from src/looder.c)
+
+The default key MUST match MAIN_KEY in src/looder.c.  If you pass -k, update
+MAIN_KEY in looder.c to the same value or the payload will not decrypt.
 
 Compile the output alongside the other sources:
-    x86_64-w64-mingw32-gcc ... src/main.c src/pe.c src/syscall.c src/cmdline.c payload.c
+    x86_64-w64-mingw32-gcc ... src/looder.c src/pe.c src/cmdline.c src/payload.c
 """
 
 import argparse
@@ -83,6 +86,12 @@ def main() -> None:
             sys.exit("error: --key must be a valid hex string")
         if not key:
             sys.exit("error: key must not be empty")
+        if key != DEFAULT_KEY:
+            print(
+                "warning: custom key specified — MAIN_KEY in src/looder.c must be "
+                "updated to match, or the loader will fail to decrypt the payload.",
+                file=sys.stderr,
+            )
 
     out_path = args.output or (os.path.splitext(args.input)[0] + ".c")
     encrypted = rc4(key, shellcode)

@@ -354,7 +354,60 @@ static void test_bad_pe(void)
         CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
               "resolve_function: AddressOfNames array overflows image → NULL");
     }
+
+    /* SizeOfImage = 0 — same guard used in CollectStubGadgets/CollectRetGadgets */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_NT_HEADERS *nt;
+        memcpy(buf, g_pe, sizeof(buf));
+        nt = (MY_NT_HEADERS *)(buf + 0x40);
+        nt->OptionalHeader.SizeOfImage = 0;
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: SizeOfImage=0 → NULL");
+    }
+
+    /* e_lfanew negative (signed 32-bit, treated as < sizeof(MY_DOS_HEADER)) */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_DOS_HEADER *dos;
+        memcpy(buf, g_pe, sizeof(buf));
+        dos = (MY_DOS_HEADER *)buf;
+        dos->e_lfanew = -1;
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: e_lfanew negative → NULL");
+    }
+
+    /* e_lfanew = 0 (zero, also < sizeof(MY_DOS_HEADER)) */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_DOS_HEADER *dos;
+        memcpy(buf, g_pe, sizeof(buf));
+        dos = (MY_DOS_HEADER *)buf;
+        dos->e_lfanew = 0;
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: e_lfanew=0 → NULL");
+    }
 }
+
+/*
+ * Regression notes for looder.c functions (CollectStubGadgets, CollectRetGadgets,
+ * PickExport, CheckImageIntegrity, ApplyPatch, ShadowStackLikely,
+ * CallShellcodeFakeStack) — these call Windows syscalls or contain x64 ABI-specific
+ * assembly and cannot be exercised in the host test suite.  Integration coverage
+ * lives in the Windows VM validation step (make && winrm upload + run).
+ *
+ * The PE bounds tests above share the same e_lfanew / SizeOfImage / export-array
+ * validation patterns as those functions, providing host-side confidence that
+ * the guard logic is correct.
+ *
+ * Windows-only regression items:
+ *   1A  ApplyPatch: original bytes captured before write; RevertPatches restores them.
+ *   1B  ShadowStackLikely: GetProcessMitigationPolicy called with 4 args, policy 15,
+ *       u32 buffer, bit 0 checked; previously queried wrong policy (1=ASLR).
+ *   1C  CallShellcodeFakeStack: XMM6-XMM15 saved/restored; CALL site 16-byte aligned.
+ *   1D  CollectStubGadgets/CollectRetGadgets: section VA+VirtualSize overflow checked.
+ *   1D  PickExport: export dir + AddressOfFunctions array bounds checked.
+ */
 
 /* ------------------------------------------------------------------ */
 /* Entry                                                                */
