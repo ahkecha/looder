@@ -20,6 +20,7 @@ typedef u16  WORD;
 typedef int  BOOL;
 typedef u64  ULONG64;
 typedef u64  UINT_PTR;
+typedef u64  ULONG_PTR;
 
 #define MY_TRUE  1
 #define MY_FALSE 0

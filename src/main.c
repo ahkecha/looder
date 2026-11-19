@@ -83,7 +83,6 @@ typedef struct {
     ULONG_PTR Information;
     NTSTATUS  Status;
 } IO_STATUS_BLOCK;
-#define ULONG_PTR u64
 
 static void write_str(const char *s)
 {
@@ -268,6 +267,29 @@ static void run_memory_test(ptr ntdll)
 /* Entry point                                                          */
 /* ================================================================== */
 
+/*
+ * loader_exit — terminate the process cleanly.
+ *
+ * A no-CRT Windows entry point must not return: there is no valid return
+ * address on the stack at process startup.  We resolve ExitProcess from
+ * kernel32 via the same PEB/export path used everywhere else.  If that
+ * fails (which should never happen on a normal Windows system), we trap.
+ */
+#ifdef LOADER_NO_CRT
+static void __attribute__((noreturn)) loader_exit(i32 code)
+{
+    ptr k32 = get_module_by_hash(hash_api("kernel32.dll"));
+    if (k32) {
+        ptr fn = resolve_function(k32, hash_api("ExitProcess"));
+        if (fn) {
+            typedef void (*fn_ep)(DWORD);
+            ((fn_ep)fn)((DWORD)code);
+        }
+    }
+    __builtin_trap();
+}
+#endif /* LOADER_NO_CRT */
+
 static void print_help(void)
 {
     write_str("looder — Windows x64 internals research harness\n");
@@ -306,7 +328,11 @@ void LoaderMain(void)
 
     if (cmdline_has_flag(cmdline, "--help")) {
         print_help();
+#ifdef LOADER_NO_CRT
+        loader_exit(0);
+#else
         return;
+#endif
     }
     verbose = cmdline_has_flag(cmdline, "--verbose");
 
@@ -315,7 +341,11 @@ void LoaderMain(void)
     ntdll = get_module_by_hash(hash_api("ntdll.dll"));
     if (!ntdll) {
         write_str("[!] ntdll not found in PEB module list\n");
+#ifdef LOADER_NO_CRT
+        loader_exit(1);
+#else
         return;
+#endif
     }
     write_str("[*] ntdll base: ");
     write_hex64((u64)(uptr)ntdll);
@@ -326,18 +356,33 @@ void LoaderMain(void)
     run_memory_test(ntdll);
 
     write_str("[*] done\n");
+#ifdef LOADER_NO_CRT
+    loader_exit(0);
+#endif
 }
 
 #ifdef LOADER_NO_CRT
+/*
+ * Process entry point.
+ *
+ * A Windows executable entry point receives control directly from the
+ * process loader, not via a call with a valid return address.  Executing
+ * RET here would jump to whatever happened to be on the stack at startup,
+ * which is undefined.
+ *
+ * LoaderMain() calls loader_exit(), which calls ExitProcess, so control
+ * never returns here.  The UD2 is a defensive trap in case something goes
+ * wrong before loader_exit is reached.
+ */
 __asm__(
     ".text\n"
     ".globl mainCRTStartup\n"
     ".intel_syntax noprefix\n"
     "mainCRTStartup:\n"
     "    and  rsp, -16\n"
+    "    sub  rsp, 0x28\n"   /* shadow space per Windows x64 ABI */
     "    call LoaderMain\n"
-    "    xor  ecx, ecx\n"
-    "    ret\n"
+    "    ud2\n"               /* should never reach here */
     ".att_syntax\n"
 );
 #else

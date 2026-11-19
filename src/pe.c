@@ -9,10 +9,6 @@ static usize str_len(const char *s)
     return (usize)(p - s);
 }
 
-static void mem_copy(u8 *dst, const u8 *src, usize n)
-{
-    while (n--) *dst++ = *src++;
-}
 
 /* ================================================================== */
 /* Hash                                                                 */
@@ -98,42 +94,81 @@ static DWORD hash_module_leaf(const char *leaf, usize leaf_len)
     return hash_api(buf);
 }
 
+/*
+ * rva_ok — return 1 if [rva, rva+size) is entirely within the image.
+ * Handles the size==0 case: a zero-size region is valid as long as rva
+ * itself is in range.
+ */
+static int rva_ok(DWORD rva, DWORD size, DWORD image_size)
+{
+    if (rva >= image_size) return 0;
+    if (size > image_size - rva) return 0;
+    return 1;
+}
+
 ptr resolve_function(ptr mod, DWORD fn_hash)
 {
-    MY_DOS_HEADER      *dos;
-    MY_NT_HEADERS      *nt;
+    MY_DOS_HEADER       *dos;
+    MY_NT_HEADERS       *nt;
     MY_EXPORT_DIRECTORY *ed;
-    DWORD               dir_start, dir_end;
-    DWORD              *fa, *fn;
-    u16                *fo;
-    DWORD               i;
+    DWORD                image_size;
+    DWORD                dir_start, dir_size, dir_end;
+    DWORD               *fa, *fn_names;
+    u16                 *fo;
+    DWORD                i;
 
     if (!mod) return 0;
     dos = (MY_DOS_HEADER *)mod;
     if (dos->e_magic != MY_DOS_SIGNATURE) return 0;
 
+    /* Bound e_lfanew: must be past the DOS header and within reason */
+    if (dos->e_lfanew < (i32)sizeof(MY_DOS_HEADER)) return 0;
+    if (dos->e_lfanew > 0x10000) return 0;
+
     nt = (MY_NT_HEADERS *)((u8 *)mod + dos->e_lfanew);
     if (nt->Signature != MY_NT_SIGNATURE) return 0;
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= MY_DIRECTORY_ENTRY_EXPORT) return 0;
 
+    image_size = nt->OptionalHeader.SizeOfImage;
+    if (!image_size) return 0;
+
     dir_start = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-    dir_end   = dir_start + nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size;
+    dir_size  = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size;
     if (!dir_start) return 0;
+    /* Check export directory fits inside the image (guards against overflow too) */
+    if (!rva_ok(dir_start, dir_size, image_size)) return 0;
+    dir_end = dir_start + dir_size;
 
     ed = (MY_EXPORT_DIRECTORY *)((u8 *)mod + dir_start);
     if (!ed->NumberOfNames || !ed->AddressOfNames) return 0;
 
-    fa = (DWORD *)((u8 *)mod + ed->AddressOfFunctions);
-    fn = (DWORD *)((u8 *)mod + ed->AddressOfNames);
-    fo = (u16   *)((u8 *)mod + ed->AddressOfNameOrdinals);
+    /* Validate the three export arrays fit inside the image */
+    if (!rva_ok(ed->AddressOfFunctions,
+                ed->NumberOfFunctions * (DWORD)sizeof(DWORD), image_size)) return 0;
+    if (!rva_ok(ed->AddressOfNames,
+                ed->NumberOfNames * (DWORD)sizeof(DWORD), image_size)) return 0;
+    if (!rva_ok(ed->AddressOfNameOrdinals,
+                ed->NumberOfNames * (DWORD)sizeof(u16), image_size)) return 0;
+
+    fa       = (DWORD *)((u8 *)mod + ed->AddressOfFunctions);
+    fn_names = (DWORD *)((u8 *)mod + ed->AddressOfNames);
+    fo       = (u16   *)((u8 *)mod + ed->AddressOfNameOrdinals);
 
     for (i = 0; i < ed->NumberOfNames; i++) {
-        const char *name = (const char *)((u8 *)mod + fn[i]);
+        const char *name;
         DWORD        rva;
+        u16          ord;
 
+        /* Validate name RVA before dereferencing */
+        if (!rva_ok(fn_names[i], 1, image_size)) continue;
+        name = (const char *)((u8 *)mod + fn_names[i]);
         if (hash_api(name) != fn_hash) continue;
 
-        rva = fa[fo[i]];
+        /* Validate ordinal index against NumberOfFunctions */
+        ord = fo[i];
+        if (ord >= ed->NumberOfFunctions) continue;
+        rva = fa[ord];
+        if (!rva) continue;
 
         if (rva >= dir_start && rva < dir_end) {
             /*
@@ -143,11 +178,15 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
              * Fix (defect F): extract the module leaf (up to the dot),
              * append ".dll", then hash to match the PEB module list entry.
              */
-            const char *fwd = (const char *)((u8 *)mod + rva);
-            const char *dot = fwd;
+            const char *fwd;
+            const char *dot;
             char        leaf[68], fname[128];
             usize       k = 0;
             ptr         h;
+
+            if (!rva_ok(rva, 1, image_size)) return 0;
+            fwd = (const char *)((u8 *)mod + rva);
+            dot = fwd;
 
             while (*dot && *dot != '.') dot++;
             if (!*dot) return 0;
@@ -181,6 +220,8 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
             return 0;
         }
 
+        /* Validate function RVA before returning it */
+        if (!rva_ok(rva, 1, image_size)) continue;
         return (ptr)((u8 *)mod + rva);
     }
     return 0;
@@ -214,12 +255,13 @@ ptr follow_stub(ptr stub)
 }
 
 /*
- * x86-64 instruction length decoder.
+ * Limited x86-64 instruction length decoder for NT syscall stub scanning.
  *
- * Covers the common encodings needed to scan NT syscall stubs: standard
- * 1- and 2-byte opcodes, ModRM, SIB, displacement, immediate operands,
- * REX prefixes, and VEX2/VEX3/EVEX prefixes (without decoding their
- * per-opcode immediates).
+ * Handles the encodings observed in Windows NT syscall stubs: REX prefixes,
+ * the standard 1- and 2-byte opcode map, ModRM, SIB, and displacement bytes,
+ * and common immediate sizes.  VEX2/VEX3/EVEX are recognized but their
+ * per-opcode immediates are not decoded.  Many valid x86-64 encodings are
+ * not covered.  Do not use this as a general-purpose disassembler.
  */
 int decode_insn_len(const u8 *p, usize avail)
 {
@@ -460,5 +502,5 @@ int resolve_stub_ex(ptr func, DWORD *ssn_out, ptr *gadget_out)
 #ifdef TEST_BUILD
 static void _pe_suppress_unused(void)
     __attribute__((unused));
-static void _pe_suppress_unused(void) { (void)mem_copy; (void)str_len; }
+static void _pe_suppress_unused(void) { (void)str_len; }
 #endif

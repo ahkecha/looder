@@ -196,6 +196,7 @@ static void build_synthetic_pe(void)
     nt->FileHeader.Machine            = 0x8664; /* x64 */
     nt->FileHeader.SizeOfOptionalHeader = sizeof(MY_OPTIONAL_HEADER);
     nt->OptionalHeader.Magic          = 0x20B;  /* PE32+ */
+    nt->OptionalHeader.SizeOfImage    = sizeof(g_pe);
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
 
     /* Export directory at RVA 0xE8, size covers through the name string */
@@ -284,6 +285,74 @@ static void test_bad_pe(void)
         nt->OptionalHeader.NumberOfRvaAndSizes = 0;
         CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
               "resolve_function: NumberOfRvaAndSizes=0 → NULL");
+    }
+
+    /* SizeOfImage == 0 — new bounds check rejects it */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_NT_HEADERS *nt;
+        memcpy(buf, g_pe, sizeof(buf));
+        nt = (MY_NT_HEADERS *)(buf + 0x40);
+        nt->OptionalHeader.SizeOfImage = 0;
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: SizeOfImage=0 → NULL");
+    }
+
+    /* e_lfanew too small (overlaps DOS header) */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_DOS_HEADER *dos;
+        memcpy(buf, g_pe, sizeof(buf));
+        dos = (MY_DOS_HEADER *)buf;
+        dos->e_lfanew = 4; /* inside the DOS header */
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: e_lfanew too small → NULL");
+    }
+
+    /* e_lfanew unreasonably large */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_DOS_HEADER *dos;
+        memcpy(buf, g_pe, sizeof(buf));
+        dos = (MY_DOS_HEADER *)buf;
+        dos->e_lfanew = 0x20000;
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: e_lfanew > 0x10000 → NULL");
+    }
+
+    /* Export directory RVA beyond SizeOfImage */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_NT_HEADERS *nt;
+        memcpy(buf, g_pe, sizeof(buf));
+        nt = (MY_NT_HEADERS *)(buf + 0x40);
+        nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress =
+            nt->OptionalHeader.SizeOfImage; /* == SizeOfImage, out of bounds */
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: export dir RVA == SizeOfImage → NULL");
+    }
+
+    /* Ordinal index >= NumberOfFunctions */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_EXPORT_DIRECTORY *ed;
+        memcpy(buf, g_pe, sizeof(buf));
+        ed = (MY_EXPORT_DIRECTORY *)(buf + 0xE8);
+        ed->NumberOfFunctions = 0; /* ordinal 0 now out of range */
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: ordinal >= NumberOfFunctions → NULL");
+    }
+
+    /* AddressOfNames array would overflow image */
+    {
+        unsigned char buf[sizeof(g_pe)];
+        MY_EXPORT_DIRECTORY *ed;
+        memcpy(buf, g_pe, sizeof(buf));
+        ed = (MY_EXPORT_DIRECTORY *)(buf + 0xE8);
+        /* Place names array near the end, so names_count * 4 overflows */
+        ed->AddressOfNames = sizeof(g_pe) - 2;
+        CHECK(resolve_function((ptr)buf, hash_api("TestFunction")) == 0,
+              "resolve_function: AddressOfNames array overflows image → NULL");
     }
 }
 
