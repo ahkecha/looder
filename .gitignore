@@ -5,3 +5,6 @@ __pycache__/
 *.obj
 sign/
 src/names_enc.h
+tests/run_tests
+looder.exe
+looder_debug.exe

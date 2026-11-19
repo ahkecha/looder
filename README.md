@@ -1,85 +1,170 @@
 # looder
 
-Windows x64 loader. Decrypts an RC4 blob embedded in the binary and runs it. Written to evaluate a custom EDR - the goal was to strip every signal that fires unconditionally on any direct-syscall loader, not to be a generic framework.
+A Windows x64 internals research harness.
 
-Single source file, no imports, no CRT.
+This project demonstrates selected Windows execution mechanisms using only code reachable without an import table: PEB walking, PE export resolution, syscall stub parsing, and direct NT syscall invocation. It does not perform any payload execution, security-control bypass, or evasion.
 
-```
-make            # looder.exe  (~24 KB, 0 DLL imports)
-make crt        # looder_crt.exe  (ordinary mingw build, ~160 KB)
-make trace      # looder_trace.exe  (prints each stage to stderr)
-```
+---
 
-## Flags
+## Research motivation
 
-| flag | effect |
-|---|---|
-| _(none)_ | run the payload in this process |
-| `--detach` | spawn a detached child to run it, exit immediately |
-| `--no-patch` | skip the AMSI/ETW patches |
-| `--quiet` | no anti-debug checks, no patches |
-| `--no-spoof` | use a plain `call` instead of the `jmp` + ret-gadget chain |
+Understanding how Windows EDR products observe process execution requires understanding what the kernel and loaded modules expose. This project makes those mechanisms explicit and reproducible:
+
+- How does a process find its own loaded modules without calling `GetModuleHandle`?
+- How are NT system call numbers assigned to functions in ntdll stubs?
+- What does it mean to invoke a syscall "directly" and what does the kernel actually see?
+- How does the Windows x64 ABI constrain what a function may and must preserve?
+
+The answers are more interesting when confirmed by working code rather than documentation alone.
+
+---
 
 ## What it does
 
-**1. Payload runs from an image-backed page**
+When run on Windows x64, `looder.exe`:
 
-The decrypted payload sits in `.bss`, page-aligned. The `NtProtect` that makes it executable hits an image page, not a private allocation. Private executable memory is the loudest signal a loader can produce; this avoids it entirely.
+1. Walks the PEB `InMemoryOrder` module list to enumerate loaded DLLs.
+2. Resolves `NtAllocateVirtualMemory`, `NtFreeVirtualMemory`, and `NtQueryInformationProcess` by hashing their export names in ntdll.
+3. Parses each function's stub to extract its syscall service number (SSN) and the address of the `syscall; ret` sequence.
+4. Allocates a small private buffer via direct syscall, writes a known byte pattern to it, verifies the pattern, and frees the buffer.
+5. Reports all findings to stderr.
+6. Exits.
 
-**2. Syscall gadgets from ntdll**
+No code is decrypted or executed. No security controls are modified.
 
-Instead of allocating a private `syscall; ret` stub (itself a signature — private executable memory whose entire content is `syscall`), the loader scans ntdll for the canonical stub pattern and builds a pool of up to 64 real addresses. The pool rotates on every call so no single address accumulates in the call graph.
+---
 
-**3. RSP spoof**
+## Architecture
 
-The syscall gadget is entered with `jmp`, so no return address from this module sits on the stack at kernel entry. The 8 bytes that `call` would have used are filled with an ntdll `ret` address instead. CET shadow stacks make the extra `ret` illegal, so the loader checks the process mitigation policy and falls back to a plain `call` when needed.
+```
+src/
+  types.h        Primitive type aliases (u8, u32, u64, uptr, …)
+  winstructs.h   Windows structure layouts (PEB, TEB, PE headers, …)
+  pe.h / pe.c    PE parsing, export resolution, instruction length decoder
+  syscall.h / .c Syscall stub parser, DoSyscall6 assembly, NT wrappers
+  cmdline.h / .c Command-line flag parsing
+  main.c         Research harness entry point
 
-**4. ETW before AMSI, both reverted**
-
-ETW is patched first so the loader's own actions go unrecorded. The patches are written with `NtWriteVirtualMemory` without opening the page up — writing a read-only page of your own process works without `NtProtect`, which removes the "code page flipped to RWX" step that products look for. Both patches are taken back out as soon as the payload returns, leaving no standing evidence.
-
-**5. Clean process tree**
-
-Process creation hits `PsSetCreateProcessNotifyRoutine` in the kernel regardless of what userland does, so a child process is always visible. The payload runs in this process by default. `--detach` is there for when the shell prompt needs to come back immediately; the cost is documented.
-
-**6. Fabricated stack**
-
-A private allocation the size of the real thread stack, filled with 18 frames: shadow space, a saved-RBP chain, and return addresses pulled from real ntdll and kernel32 exports. The TEB `StackBase`/`StackLimit` are patched to match while the payload runs and restored on return.
-
-**7. Everything else**
-
-API names are encoded in a table and decoded one at a time through a `volatile` pointer (without this, the optimizer folds the decode into a constant and writes the plaintext name as an immediate in `.text`). The syscall stub builds the SSN from two byte moves instead of `mov eax, imm32`. Decoy allocations carry a copy of the encrypted blob as content and stay live across the run. Anti-debug: PEB flags, debug port, debug object, debug flags, hardware breakpoints, timing oracle (100 ms window, wall clock + cycle ratio), image integrity check.
-
-## What it cannot touch
-
-The kernel layer. `ProcessInstrumentationCallback` fires on every syscall regardless of how it was invoked. `PsSetCreateProcessNotifyRoutine`, `ObRegisterCallbacks`, kernel ETW and minifilters all operate below anything userland can reach. The payload's own behaviour — network, injection, child processes — is entirely visible. File and reputation heuristics apply to the binary itself: it's unsigned, imports nothing, and decrypts an embedded blob, which is a recognisable shape even without a signature hit.
-
-## Payload
-
-The embedded blob is RC4 with the static `MAIN_KEY` in `looder.c`. Use `tools/encrypt_shellcode.py` to produce a linkable `.c` file from a raw `.bin`:
-
-```bash
-python3 tools/encrypt_shellcode.py payload.bin
-# writes payload.c  (defines encrypted_shellcode[] and encrypted_shellcode_len)
+tests/
+  run_tests.c    Test runner
+  test_pe.c      PE parsing and instruction decoder tests
+  test_cmdline.c Command-line parser tests
 ```
 
-Then compile it alongside `looder.c`:
+The PE parsing and command-line code is portable C with no Windows dependencies and compiles and tests on macOS and Linux.
 
-```bash
-x86_64-w64-mingw32-gcc -O2 -s -fno-builtin -fno-stack-protector \
-    -DLOADER_NO_CRT -nostdlib -e mainCRTStartup \
-    -o looder.exe src/looder.c payload.c
+---
+
+## Windows internals concepts demonstrated
+
+**PEB / TEB structure**
+
+The Process Environment Block is accessible via `GS:0x60` on x64. Its `Ldr` pointer leads to a doubly-linked list of `LDR_DATA_TABLE_ENTRY` nodes, each carrying the base address and name of a loaded module. This is how `GetModuleHandle` works internally and how the linker resolves imports at process start.
+
+**PE export resolution**
+
+Each DLL's export directory contains three parallel arrays: function RVAs, name strings, and name ordinals. A name lookup hashes the query and walks the name array. Some entries are "forwarded exports" — the RVA falls inside the export directory and the bytes are `"MODULE.FunctionName"` redirecting to another DLL.
+
+**Syscall stubs**
+
+NT functions in ntdll are thin stubs of the form:
+```
+4C 8B D1          mov r10, rcx
+B8 xx xx xx xx    mov eax, <SSN>
+0F 05             syscall
+C3                ret
+```
+The SSN identifies the kernel service. `NtAllocateVirtualMemory` on a given Windows build always has the same SSN; between builds it may differ.
+
+**Direct syscall**
+
+Calling the stub with `call` causes the kernel to see the ntdll address as the return address. Calling the `0F 05` sequence directly causes the kernel to see the caller's address instead. Both are observable to kernel-mode telemetry; neither is hidden from the kernel.
+
+**Windows x64 ABI**
+
+The Windows x64 calling convention requires 32 bytes of "shadow space" above the return address before each call. Integer arguments go in RCX, RDX, R8, R9, then the stack. RBX, RBP, RDI, RSI, R12–R15, and XMM6–XMM15 are nonvolatile and must be preserved across calls. The syscall instruction uses a parallel convention: the kernel expects the first argument in R10 (not RCX), and the SSN in EAX.
+
+---
+
+## Platform requirements
+
+- **Target**: Windows x64 (Windows 10 or later recommended)
+- **Cross-compiler**: `x86_64-w64-mingw32-gcc` (mingw-w64)
+  - macOS: `brew install mingw-w64`
+  - Debian/Ubuntu: `apt install gcc-mingw-w64-x86-64`
+- **Host tests**: any C99 compiler (`cc`, `clang`, `gcc`)
+
+---
+
+## Build
+
+```sh
+# Windows binary (requires mingw-w64)
+make
+
+# Windows binary with debug symbols and no optimisation
+make debug
+
+# Host-side unit tests (no Windows required)
+make test
+
+# Remove build outputs
+make clean
 ```
 
-Options:
+If `x86_64-w64-mingw32-gcc` is not installed, `make` and `make debug` report the missing compiler and exit non-zero. `make test` works on any POSIX host.
 
-| flag | effect |
-|---|---|
-| `-o PATH` | output path (default: `<input>.c`) |
-| `-k HEX` | 16-byte RC4 key as hex (default: `MAIN_KEY` from `looder.c`) |
+---
 
-The payload area is `0x2000` bytes. Adjust `PAYLOAD_AREA_SIZE` in `looder.c` for larger payloads (must stay a multiple of the page size).
+## Testing
 
-## `make trace`
+```sh
+make test
+```
 
-Builds with `-DLOADER_TRACE`, which prints each stage to stderr. Useful for seeing exactly where a run stops on a given machine.
+Tests cover:
+
+- `hash_api`: case-insensitive hashing, distinct inputs produce distinct hashes, forwarded-export leaf normalization.
+- `decode_insn_len`: single-byte opcodes, REX prefixes, ModRM/SIB, truncated input, the canonical NT stub byte sequence.
+- `resolve_stub_ex`: correct SSN and gadget extraction from a synthetic stub; non-matching stub returns 0.
+- `resolve_function`: name lookup in a synthetic PE; unknown name returns NULL; bad magic returns NULL; zero export RVA returns NULL.
+- `cmdline_has_flag`: present / absent, word boundaries, case sensitivity, repeated flags, NULL inputs, quoted paths.
+
+Tests do not require Windows and do not execute any Windows system calls.
+
+---
+
+## Known limitations
+
+- **No runtime Windows validation**: the Windows binary is built and cross-compilation is verified, but runtime behaviour can only be confirmed on a Windows system. The SSN extraction, PEB walking, and direct syscall all require Windows x64.
+- **SSNs are build-specific**: syscall service numbers vary between Windows versions and even cumulative updates. The harness reports whatever value it reads from the running system; there is no hardcoded table.
+- **Output requires stderr**: the harness resolves `NtWriteFile` to write output. If ntdll is unavailable or corrupted the binary exits silently.
+- **Forwarded exports**: the forwarded-export resolver appends `.dll` to the module leaf name before looking it up in the PEB. This covers the common case (`KERNEL32.dll`, `ntdll.dll`). DLLs forwarded via API-set names (`api-ms-win-*.dll`) are not followed.
+- **No unwind metadata**: the no-CRT build emits no `.pdata` section. Stack unwinding through frames the harness establishes will fail. This is a known constraint of a nostdlib binary on Windows.
+
+---
+
+## What this project does NOT do
+
+- Execute shellcode or any externally-supplied code.
+- Patch, bypass, or disable AMSI, ETW, or any other security control.
+- Attempt to conceal itself from EDR products, kernel callbacks, or memory scanners.
+- Rotate syscall gadgets to obscure call-graph telemetry.
+- Fabricate execution stacks or modify TEB stack metadata.
+- Perform anti-debugging or anti-analysis checks.
+- Spawn child processes or inject into other processes.
+- Persist across reboots or modify the registry.
+
+---
+
+## Research scope and responsible use
+
+This project is intended for security researchers, students, and engineers who want to understand Windows internals at a low level. The techniques demonstrated here are documented in public Microsoft documentation, academic papers, and open-source security tooling.
+
+The code should not be used to bypass security controls on systems you do not own or have explicit written authorisation to test. Building a more capable loader, implant, or evasion tool from this codebase would contradict its purpose and is outside its intended scope.
+
+---
+
+## License
+
+No license file is present in this repository. All rights reserved pending a decision on licensing terms.
