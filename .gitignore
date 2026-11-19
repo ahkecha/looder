@@ -3,4 +3,5 @@
 *.o
 *.obj
 sign/
+src/names_enc.h
 
