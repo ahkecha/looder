@@ -162,3 +162,11 @@ PEB walk, export resolution, SSN extraction, and direct-syscall alloc/free all c
 ## License
 
 No license file is present in this repository. All rights reserved pending a decision on licensing terms.
+
+---
+
+## Disclaimer
+
+RC4 is a well-known cipher and is flagged by most AV/EDR products out of the box  this is expected and by design (the project exists to study those detections, not evade all of them). No effort has been made to substitute a less-detected cipher.
+
+This project is published for **educational and authorized research purposes only**. The authors are not responsible for any misuse, damage, or legal consequences arising from use of this code. Use it only on systems and environments you own or have explicit written permission to test.
