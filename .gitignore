@@ -1,7 +1,7 @@
 # build output
+__pycache__/
 *.exe
 *.o
 *.obj
 sign/
 src/names_enc.h
-
