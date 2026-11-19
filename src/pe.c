@@ -142,17 +142,21 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
 
     nt = (MY_NT_HEADERS *)((u8 *)mod + dos->e_lfanew);
     if (nt->Signature != MY_NT_SIGNATURE) return 0;
-    if (nt->OptionalHeader.NumberOfRvaAndSizes <= MY_DIRECTORY_ENTRY_EXPORT) return 0;
 
+    /* Read only the minimum fields needed before we know the declared image size.
+     * e_lfanew is bounded to [sizeof(DOS), 0x10000] so the reads below are at
+     * most ~0x10050 bytes from mod; any valid or synthetic test PE maps that far. */
     image_size = nt->OptionalHeader.SizeOfImage;
     if (!image_size) return 0;
     image_end  = (const u8 *)mod + image_size;
 
-    /* NT headers must fit within the image */
+    /* NT headers must fit within the declared image before reading any other fields */
     {
         DWORD nt_end = (DWORD)dos->e_lfanew + (DWORD)sizeof(MY_NT_HEADERS);
         if (nt_end < (DWORD)dos->e_lfanew || nt_end > image_size) return 0;
     }
+
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= MY_DIRECTORY_ENTRY_EXPORT) return 0;
 
     dir_start = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
     dir_size  = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size;
@@ -269,8 +273,10 @@ ptr follow_stub(ptr stub)
     int hop;
     for (hop = 0; hop < 4; hop++) {
         if (p[0] == 0xE9) {
-            /* relative JMP rel32 */
-            p = p + 5 + *(i32 *)(p + 1);
+            /* relative JMP rel32 — reject displacements beyond ±512 MiB */
+            i32 disp = *(i32 *)(p + 1);
+            if (disp > 0x20000000 || disp < -0x20000000) break;
+            p = p + 5 + disp;
             continue;
         }
         if (p[0] == 0xFF && p[1] == 0x25) {

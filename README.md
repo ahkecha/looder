@@ -79,7 +79,9 @@ Options:
 | `-o PATH` | output path (default: `<input>.c`) |
 | `-k HEX` | 16-byte RC4 key as hex (default: `MAIN_KEY` from `looder.c`) |
 
-`src/payload.c` ships as an empty stub (`encrypted_shellcode_len = 0`); with an empty payload the loader decrypts zero bytes and exits normally. The payload area is `0x2000` bytes — adjust `PAYLOAD_AREA_SIZE` in `src/looder.c` for larger payloads (must remain a multiple of the page size).
+`src/payload.c` ships as an empty stub (`encrypted_shellcode_len = 0`).  Running the loader with an empty payload is **not** a no-op — it performs the full startup sequence (syscall init, CET check, seed, ETW/AMSI patches if not `--no-patch`, anti-debug checks if not `--quiet`) before `DecryptPayload` returns a decryption failure and the loader exits with `LOADER_EPAYLOAD` (-3) rather than 0.  The exit code is propagated to `NtTerminateProcess`, so the parent process sees a non-zero result.
+
+The payload area is `0x2000` bytes — adjust `PAYLOAD_AREA_SIZE` in `src/looder.c` for larger payloads (must remain a multiple of the page size).
 
 ---
 
@@ -110,6 +112,22 @@ tests/
 ```
 
 The PE parsing and command-line code is portable C with no Windows dependencies and compiles and tests on macOS and Linux.
+
+---
+
+## Exit codes
+
+`LoaderMain` propagates `ExecuteShellcode`'s return value to `NtTerminateProcess`:
+
+| Code | Value | Meaning |
+|---|---|---|
+| `LOADER_OK`      |  0 | Payload executed and returned |
+| `LOADER_EINIT`   | -1 | Syscall initialisation failed |
+| `LOADER_EUNSAFE` | -2 | Anti-debug check fired |
+| `LOADER_EPAYLOAD`| -3 | Decryption failed (wrong key or empty payload) |
+| `LOADER_ESTACK`  | -4 | Fake-stack allocation failed |
+| `LOADER_EPROT`   | -5 | `NtProtect` on the payload area failed |
+| `LOADER_ECLEAN`  | -6 | Payload ran but one or more patches could not be reverted |
 
 ---
 

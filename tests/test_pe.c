@@ -389,6 +389,45 @@ static void test_bad_pe(void)
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* follow_stub displacement tests                                       */
+/* ------------------------------------------------------------------ */
+
+static void test_follow_stub_displacement(void)
+{
+    /* No JMP: returns input unchanged (covered in resolve_stub_ex tests too) */
+    {
+        u8 code[] = {0x4C, 0x8B, 0xD1, 0xC3};
+        CHECK(follow_stub((ptr)code) == (ptr)code,
+              "follow_stub: non-JMP returns input unchanged");
+    }
+
+    /* Relative JMP with zero displacement — should follow to code+5 */
+    {
+        u8 code[6] = {0xE9, 0x00, 0x00, 0x00, 0x00, 0x4C};
+        /* E9 disp32=0: target = (code+5) + 0 = code+5 (the 0x4C byte, not a JMP) */
+        CHECK(follow_stub((ptr)code) == (ptr)(code + 5),
+              "follow_stub: relative JMP disp=0 is followed");
+    }
+
+    /* Relative JMP with large positive displacement (> 512 MiB) — must NOT follow */
+    {
+        /* 0x30201000 = 806420480 > 0x20000000 (536870912) */
+        u8 code[5] = {0xE9, 0x00, 0x10, 0x20, 0x30};
+        /* Displacement check breaks the hop loop; follow_stub returns code itself */
+        CHECK(follow_stub((ptr)code) == (ptr)code,
+              "follow_stub: JMP with large positive displacement is NOT followed");
+    }
+
+    /* Relative JMP with large negative displacement (< -512 MiB) — must NOT follow */
+    {
+        /* 0x80000000 as i32 = -2147483648 < -0x20000000 */
+        u8 code[5] = {0xE9, 0x00, 0x00, 0x00, 0x80};
+        CHECK(follow_stub((ptr)code) == (ptr)code,
+              "follow_stub: JMP with large negative displacement is NOT followed");
+    }
+}
+
 /*
  * Regression notes for looder.c functions (CollectStubGadgets, CollectRetGadgets,
  * PickExport, CheckImageIntegrity, ApplyPatch, ShadowStackLikely,
@@ -402,11 +441,17 @@ static void test_bad_pe(void)
  *
  * Windows-only regression items:
  *   1A  ApplyPatch: original bytes captured before write; RevertPatches restores them.
- *   1B  ShadowStackLikely: GetProcessMitigationPolicy called with 4 args, policy 15,
- *       u32 buffer, bit 0 checked; previously queried wrong policy (1=ASLR).
+ *       Partial writes rolled back before slow-path retry.
+ *   1B  ShadowStackLikely: GetProcessMitigationPolicy called with 4 args (usize last),
+ *       policy 15, u32 buffer, bit 0 checked.  Returns tri-state: 1/0/-1.
+ *       Caller sets CET-safe path for both 1 (confirmed) and -1 (unknown).
  *   1C  CallShellcodeFakeStack: XMM6-XMM15 saved/restored; CALL site 16-byte aligned.
- *   1D  CollectStubGadgets/CollectRetGadgets: section VA+VirtualSize overflow checked.
- *   1D  PickExport: export dir + AddressOfFunctions array bounds checked.
+ *   1D  CollectStubGadgets/CollectRetGadgets: SizeOfOptionalHeader validated;
+ *       section-table extent checked before loop; VA+VirtualSize overflow checked.
+ *   1D  PickExport: 32-bit overflow in expRva+sizeof(dir) check fixed.
+ *   2   LoaderMain: ExecuteShellcode result propagated to NtTerminateProcess exit code.
+ *   2   SpawnDetachedChild: WAIT_OBJECT_0 (child exited) no longer treated as failure.
+ *   2   RevertPatches failures always set LOADER_ECLEAN regardless of execution result.
  */
 
 /* ------------------------------------------------------------------ */
@@ -418,6 +463,7 @@ void run_pe_tests(int *pass, int *fail)
     test_hash_api();
     test_decode_insn_len();
     test_resolve_stub_ex();
+    test_follow_stub_displacement();
     test_resolve_function_synthetic();
     test_bad_pe();
     *pass += g_pass;
