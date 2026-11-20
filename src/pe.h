@@ -30,6 +30,16 @@ ptr get_module_by_hash(DWORD mh);
 #endif /* TEST_BUILD */
 
 /*
+ * Validate a PE image and return a pointer to its export directory plus the
+ * declared image size.  All arrays referenced from the directory are checked
+ * to fit inside the image.  Shared by resolve_function() and gate_build().
+ *
+ * Returns 1 on success, 0 on any parse error.
+ */
+int pe_export_dir(ptr mod, MY_EXPORT_DIRECTORY **ed_out, DWORD *image_size_out,
+                  DWORD *dir_start_out, DWORD *dir_size_out);
+
+/*
  * Resolve an exported function in a loaded PE image by its name hash.
  *
  * Handles forwarded exports: if the export RVA falls inside the export

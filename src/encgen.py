@@ -26,6 +26,8 @@ NAMES = [
     ("NT_GETCTX",   "NtGetContextThread"),
     ("NT_WRITEVM",  "NtWriteVirtualMemory"),
     ("NT_TERM",     "NtTerminateProcess"),
+    ("NT_CLOSE",    "NtClose"),
+    ("NT_WRITEFILE","NtWriteFile"),
     ("SETCC",       "SetConsoleCtrlHandler"),
     ("GETCMDLINE",  "GetCommandLineA"),
     ("GETMODPATH",  "GetModuleFileNameW"),
@@ -41,6 +43,7 @@ NAMES = [
     ("MITPOLICY",   "GetProcessMitigationPolicy"),
     ("RTLUSTART",   "RtlUserThreadStart"),
     ("BASETHREAD",  "BaseThreadInitThunk"),
+    ("STDHANDLE",   "GetStdHandle"),
 ]
 
 def encode(plain, A, B):

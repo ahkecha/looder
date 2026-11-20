@@ -1,0 +1,38 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host tests
+        run: make test
+
+  windows-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: Cross-compile all targets
+        run: |
+          make
+          make trace
+          make debug
+      - name: Confirm zero import descriptors
+        run: |
+          if x86_64-w64-mingw32-objdump -p looder.exe | grep -q 'DLL Name'; then
+            echo "looder.exe imports a DLL"; exit 1
+          fi
+          echo "no imports"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: looder
+          path: |
+            looder.exe
+            looder_trace.exe

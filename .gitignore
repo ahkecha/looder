@@ -8,3 +8,7 @@ src/names_enc.h
 tests/run_tests
 looder.exe
 looder_debug.exe
+
+# demo build scratch
+src/payload.c.tmp
+*.bin

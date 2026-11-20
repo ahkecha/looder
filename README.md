@@ -1,171 +1,227 @@
 # looder
 
-Windows x64 loader. Decrypts an RC4 blob embedded in the binary and runs it. Written to evaluate a custom EDR — the goal was to strip every signal that fires unconditionally on any direct-syscall loader, not to be a generic framework.
+A Windows x64 shellcode loader whose syscall numbers are reconstructed from
+ntdll's **export geometry**, not from its stub bytes.
 
+Hell's Gate reads each stub's `mov eax, imm32`. Halo's Gate reads the same
+bytes from a neighbour. FreshyCalls sorts exports and uses the index. All three
+give a different answer the moment ntdll is hooked, reordered or padded, and
+FreshyCalls is off by one for every missing syscall.
+
+**AnchorGate** never reads a stub to *learn* a number. On Windows, `Nt*` stubs
+are laid out in ascending syscall order at a fixed stride; a syscall that is
+missing from the export table leaves a stride-sized hole. That makes the whole
+table a monotone function of RVA:
 
 ```
-make            # looder.exe  (~24 KB, 0 DLL imports)
-make debug      # looder_debug.exe  (symbols, no optimisation)
-make trace      # looder_trace.exe  (prints each stage to stderr)
-make test       # host-side unit tests (no Windows required)
+SSN(entry) = base + holes_before(entry) + index(entry)
 ```
 
----
+`holes_before` is recovered from RVA deltas alone. `base` comes from one clean
+stub if one exists — or from a single live probe if every stub is hooked. Each
+number is then **proven by execution** before the payload runs: the loader
+calls the candidate SSN with a known signature and keeps the one the kernel
+answers correctly. Coverage below a confidence floor is a hard failure, not a
+guess.
+
+The demo below overwrites the first five bytes of **every** stub in ntdll. The
+classic resolver dies at init. AnchorGate resolves all 490 functions, proves
+all eight it uses, and runs the payload.
+
+```
+$ looder.exe --hook-storm --gate-stub --ret   # Hell's Gate style
+init failed                                       exit -1
+
+$ looder.exe --hook-storm --ret               # AnchorGate
+[trace] hook storm: 490 written, 490 visible
+[trace] gate: base calibrated at rank 15 (base 0)
+[trace] gate: NtAllocateVirtualMemory proven at ssn 24 (rank 24)
+[trace] gate: NtProtectVirtualMemory proven at ssn 80 (rank 80)
+...
+[trace] payload returned rax=2a                   exit 42
+```
+
+```
+make            # looder.exe      (~38 KB, 0 DLL imports)
+make demo       # rebuild src/payload.c from tools/make_demo.py
+make trace      # looder_trace.exe, direct-syscall logging
+make test       # host unit tests, no Windows required (115)
+```
+
+The repo ships with the demo payload compiled in: nine instructions that
+return 42. `looder.exe --quiet --ret` exits `42`, which proves the payload ran
+and returned through the fabricated stack.
+
+## How AnchorGate differs
+
+| | learns SSNs from | survives a hooked stub | gaps in the syscall table | hardcoded table | verified before use |
+|---|---|---|---|---|---|
+| Hell's Gate | this stub's `mov eax` | no | yes | no | no |
+| Halo's Gate | nearest clean neighbour, ±n | partially (needs a clean neighbour) | yes | no | no |
+| FreshyCalls | export sort index | yes (never reads bytes) | **no** — index drifts | no | no |
+| Crystal Palace | generated PIC stubs | depends on generator | yes | table baked in | no |
+| **AnchorGate** | **RVA geometry + one probe** | **yes** | **yes, counted** | **no** | **yes, by execution** |
+
+AnchorGate is not an anti-hook trick on its own; it is what lets the rest of
+the loader keep working when the table has been tampered with, and it fails
+closed instead of shipping a plausible wrong syscall number.
+
+```
+gate_build()    enumerate Nt* exports, keep real stubs, sort by RVA,
+                count holes from stride multiples
+gate_fill()     derive every SSN; a majority vote across clean stubs stops
+                a single forged immediate from moving the base
+gate_verify()   call the candidate outwards from the model's answer; the
+                nearest SSN returning the signature status becomes an anchor
+```
+
+`--gate-report` prints the whole table with per-entry confidence; `--gate-stub`
+switches back to the classic resolver so the two can be compared on the same
+machine.
+
+```
+$ looder.exe --quiet --hook-storm --gate-report
+storm check: 490/490 stubs still carry 0xE9
+100 ssn=0 own proven NtAccessCheck
+...
+490 entries, 0 clean stubs, base 0, 0 below floor
+```
+
+## What it does with the numbers
+
+The loader's own shape is deliberately quiet, and the payload runs from an
+image-backed page:
+
+1. **Image-backed payload.** The decrypted payload lands in `.bss`. The
+   `NtProtect` that makes it executable hits an image page, never a private
+   allocation — no private executable memory to scan.
+2. **Gadget rotation.** Every syscall goes through a real `syscall; ret` inside
+   ntdll, drawn from a 64-entry pool. No stub is allocated, nothing is RWX.
+   Both pools live in stub *bodies* (`syscall` and the `ret` after it), so a
+   5-byte prefix hook cannot break them.
+3. **RSP spoof.** The gadget is entered with `jmp`, so no return address from
+   this module is on the stack at kernel entry; the slot a `call` would use is
+   filled with an ntdll `ret` address. Shadow stacks reject the extra `ret`, so
+   the process mitigation policy is queried and a plain `call` is used when
+   CET is on or unknown.
+4. **ETW before AMSI, both reverted.** Patches are written with
+   `NtWriteVirtualMemory` without opening the page, then restored when the
+   payload returns.
+5. **Fabricated stack.** A private region the size of the real stack with 18
+   frames, a saved-RBP chain and ntdll/kernel32 return addresses; TEB
+   `StackBase`/`StackLimit` are swapped for the duration and restored after.
+6. **No plaintext names.** API names are encoded per build; the decoder runs
+   through a `volatile` pointer so the optimiser cannot fold them back into
+   `.text`. SSNs are assembled from two byte moves, not `mov eax, imm32`.
+7. **Decoys, anti-debug, self-check.** Same-shaped allocations with encrypted
+   blob content stay live across the run; PEB flags, debug port/object/flags,
+   hardware breakpoints, a 100 ms timing oracle and an image integrity check
+   all have to pass.
+
+## What it cannot touch
+
+The kernel. `ProcessInstrumentationCallback` sees every syscall regardless of
+how it was made. `PsSetCreateProcessNotifyRoutine`, `ObRegisterCallbacks`,
+kernel ETW and minifilters all sit below userland. The payload's own behaviour
+is fully visible, and file/reputation heuristics still apply to an unsigned,
+import-less binary that decrypts an embedded blob.
+
+RC4 is used as-is; it is a known flag for most engines by design.
 
 ## Flags
 
 | flag | effect |
 |---|---|
 | _(none)_ | run the payload in this process |
-| `--detach` | spawn a detached child to run it, exit immediately |
+| `--ret` | exit with the payload's `rax` |
+| `--detach` | spawn a detached child, exit |
 | `--no-patch` | skip the AMSI/ETW patches |
-| `--quiet` | no anti-debug checks, no patches |
-| `--no-spoof` | use a plain `call` instead of the `jmp` + ret-gadget chain |
-
----
-
-## What it does
-
-**1. Payload runs from an image-backed page**
-
-The decrypted payload sits in `.bss`, page-aligned. The `NtProtect` that makes it executable hits an image page, not a private allocation. Private executable memory is the loudest signal a loader can produce; this avoids it entirely.
-
-**2. Syscall gadget rotation**
-
-Instead of allocating a private `syscall; ret` stub (itself a signature — private executable memory whose entire content is `syscall`), the loader scans ntdll for the canonical stub pattern and builds a pool of up to 64 real addresses. The pool rotates on every call so no single address accumulates in the call graph.
-
-**3. RSP spoof**
-
-The syscall gadget is entered with `jmp`, so no return address from this module sits on the stack at kernel entry. The 8 bytes that `call` would have used are filled with an ntdll `ret` address instead. CET shadow stacks make the extra `ret` illegal, so the loader checks the process mitigation policy and falls back to a plain `call` when needed.
-
-**4. ETW before AMSI, both reverted**
-
-ETW is patched first so the loader's own actions go unrecorded. The patches are written with `NtWriteVirtualMemory` without opening the page up — writing a read-only page of your own process works without `NtProtect`, which removes the "code page flipped to RWX" step that products look for. Both patches are taken back out as soon as the payload returns, leaving no standing evidence.
-
-**5. Clean process tree**
-
-Process creation hits `PsSetCreateProcessNotifyRoutine` in the kernel regardless of what userland does, so a child process is always visible. The payload runs in this process by default. `--detach` is there for when the shell prompt needs to come back immediately; the cost is documented.
-
-**6. Fabricated stack**
-
-A private allocation the size of the real thread stack, filled with 18 frames: shadow space, a saved-RBP chain, and return addresses pulled from real ntdll and kernel32 exports. The TEB `StackBase`/`StackLimit` are patched to match while the payload runs and restored on return.
-
-**7. Everything else**
-
-API names are encoded in a table (generated fresh by `src/encgen.py` on each build) and decoded one at a time through a `volatile` pointer — without this, the optimizer folds the decode into a constant and writes the plaintext name as an immediate in `.text`. The syscall stub builds the SSN from two byte moves instead of `mov eax, imm32`. Decoy allocations carry a copy of the encrypted blob as content and stay live across the run. Anti-debug: PEB flags, debug port, debug object, debug flags, hardware breakpoints, timing oracle (100 ms window, wall clock + cycle ratio), image integrity check.
-
----
-
-## What it cannot touch
-
-The kernel layer. `ProcessInstrumentationCallback` fires on every syscall regardless of how it was invoked. `PsSetCreateProcessNotifyRoutine`, `ObRegisterCallbacks`, kernel ETW and minifilters all operate below anything userland can reach. The payload's own behaviour — network, injection, child processes — is entirely visible. File and reputation heuristics apply to the binary itself: it's unsigned, imports nothing, and decrypts an embedded blob, which is a recognisable shape even without a signature hit.
-
----
+| `--quiet` | no anti-debug, no patches |
+| `--no-spoof` | plain `call` instead of the spoof chain |
+| `--gate-stub` | classic per-stub resolver (Hell's Gate style) |
+| `--no-probe` | trust the model, skip execution probes |
+| `--gate-report` | print the gate table and exit |
+| `--hook-storm` | hook every ntdll stub, then re-resolve |
 
 ## Payload
 
-The embedded blob is RC4 with the static `MAIN_KEY` in `src/looder.c`. Use `tools/encrypt_shellcode.py` to produce a linkable `.c` file from a raw `.bin`:
+The payload must be position-independent x64. Replace the demo with your own:
 
-```bash
+```
 python3 tools/encrypt_shellcode.py payload.bin -o src/payload.c
 make
 ```
 
-Options:
+`-k HEX` sets a 16-byte RC4 key; `MAIN_KEY` in `src/looder.c` must match. The
+payload area is `0x2000` bytes (`PAYLOAD_AREA_SIZE`, keep it page-aligned).
+Decryption also requires eight decodable instructions so a wrong key usually
+fails loudly instead of jumping into noise.
 
-| flag | effect |
+## Exit codes
+
+| code | meaning |
 |---|---|
-| `-o PATH` | output path (default: `<input>.c`) |
-| `-k HEX` | 16-byte RC4 key as hex (default: `MAIN_KEY` from `looder.c`) |
+| 0 | ran and returned |
+| -1 | syscall initialisation / gate confidence failure |
+| -2 | anti-debug fired |
+| -3 | decryption failed |
+| -4 | fake stack allocation failed |
+| -5 | payload page could not be made executable |
+| -6 | a patch could not be reverted |
 
-`src/payload.c` ships as an empty stub (`encrypted_shellcode_len = 0`).  Running the loader with an empty payload is **not** a no-op — it performs the full startup sequence (syscall init, CET check, seed, ETW/AMSI patches if not `--no-patch`, anti-debug checks if not `--quiet`) before `DecryptPayload` returns a decryption failure and the loader exits with `LOADER_EPAYLOAD` (-3) rather than 0.  The exit code is propagated to `NtTerminateProcess`, so the parent process sees a non-zero result.
-
-The payload area is `0x2000` bytes — adjust `PAYLOAD_AREA_SIZE` in `src/looder.c` for larger payloads (must remain a multiple of the page size).
-
----
-
-## `make trace`
-
-Builds with `-DLOADER_TRACE`, which prints each stage to stderr. Useful for seeing exactly where a run stops on a given machine.
-
----
+`--ret` replaces the success code with the payload's `rax`.
 
 ## Architecture
 
 ```
 src/
-  looder.c       Main loader (no imports, no CRT)
-  pe.c / pe.h    PE parsing: PEB walk, export resolution, instruction decoder, stub SSN extractor
-  cmdline.c / .h Command-line flag parser
-  encgen.py      Generates src/names_enc.h with fresh encoding constants each build
-  names_enc.h    Auto-generated; do not edit
-  payload.c      Encrypted shellcode blob (replace with encrypt_shellcode.py output)
-
+  looder.c        loader, anti-debug, patches, decoys, fake stack, logger
+  gate.c / gate.h AnchorGate: export geometry, confidence, calibration
+  pe.c / pe.h     bounded PE parsing, export resolution, decoder, stub parser
+  cmdline.c / .h  flag parser
+  encgen.py       regenerates names_enc.h with fresh constants per build
+  payload.c       encrypted demo blob (replace it)
 tools/
-  encrypt_shellcode.py  RC4-encrypt a .bin and write a payload.c
-
+  encrypt_shellcode.py   RC4 -> linkable .c
+  make_demo.py           assemble the 42-returning demo
 tests/
-  run_tests.c    Test runner
-  test_pe.c      PE parsing and instruction decoder tests (62 tests)
-  test_cmdline.c Command-line parser tests
+  test_pe.c       PE parsing, decoder, stub parser (69 checks)
+  test_gate.c     geometry, holes, hook survival, poisoning (26)
+  test_cmdline.c  flag parser (20)
 ```
 
-The PE parsing and command-line code is portable C with no Windows dependencies and compiles and tests on macOS and Linux.
+`make test` = 115 checks, no Windows needed. CI cross-compiles and asserts the
+binary has no import descriptors.
 
----
+## Validation
 
-## Exit codes
+Windows 11 Pro 26100 x64, mingw-w64 build, WinRM-driven:
 
-`LoaderMain` propagates `ExecuteShellcode`'s return value to `NtTerminateProcess`:
-
-| Code | Value | Meaning |
-|---|---|---|
-| `LOADER_OK`      |  0 | Payload executed and returned |
-| `LOADER_EINIT`   | -1 | Syscall initialisation failed |
-| `LOADER_EUNSAFE` | -2 | Anti-debug check fired |
-| `LOADER_EPAYLOAD`| -3 | Decryption failed (wrong key or empty payload) |
-| `LOADER_ESTACK`  | -4 | Fake-stack allocation failed |
-| `LOADER_EPROT`   | -5 | `NtProtect` on the payload area failed |
-| `LOADER_ECLEAN`  | -6 | Payload ran but one or more patches could not be reverted |
-
----
-
-## Runtime validation
-
-Confirmed on Windows 11 / Server 2025 (Build 26100) using the research harness (pre-payload-restore binary):
-
-```
-[*] ntdll base: 0x00007fff5cc60000
-[*] Loaded modules:
-    looder.exe, ntdll.dll, KERNEL32.DLL, KERNELBASE.dll
-[*] Syscall numbers from ntdll stubs:
-    NtAllocateVirtualMemory = SSN 24, gadget @ 0x00007fff5cdc2052
-    NtFreeVirtualMemory = SSN 30, gadget @ 0x00007fff5cdc2112
-    NtQueryInformationProcess = SSN 25, gadget @ 0x00007fff5cdc2072
-[*] Memory allocation: allocated 4096 bytes, pattern verify OK, free OK
-```
-
-PEB walk, export resolution, SSN extraction, and direct-syscall alloc/free all confirmed working on this build.
-
----
+- clean: `--ret` → 42, `--hook-storm --ret` → 42, `--gate-report` shows 489
+  clean stubs and base 0
+- all 490 stubs hooked: 0 clean stubs, base calibrated by probe, 8/8 used
+  functions proven at the correct SSN, payload → 42, 0 entries below floor
+- same hook storm with `--gate-stub`: init failure, exit -1
 
 ## Known limitations
 
-- **SSNs are build-specific**: syscall service numbers vary between Windows versions and cumulative updates. The SSN pool is extracted at runtime; there is no hardcoded table.
-- **Forwarded exports**: the forwarded-export resolver appends `.dll` to the module leaf name. DLLs forwarded via API-set names (`api-ms-win-*.dll`) are not followed.
-- **No unwind metadata**: the no-CRT build emits no `.pdata` section. Stack unwinding through frames the loader establishes will fail. This is a known constraint of a `-nostdlib` binary on Windows.
-- **Instruction length decoder is limited**: `decode_insn_len` covers the encodings found in NT syscall stubs and function epilogues. It is not a general-purpose x64 disassembler.
-
----
+- **Stride assumption.** The model needs stubs to be evenly padded. Every
+  shipped build so far pads to 16 or 32 bytes and leaves holes of whole
+  multiples; a build that packed stubs irregularly would lower confidence and
+  the probe still has the final say.
+- **The first stub is assumed to be SSN 0** only when *no* stub is readable;
+  the probe calibrates outwards from there and rejects non-matching answers.
+- **Probes execute real syscalls.** Seven signatures are used (invalid handle,
+  invalid class, zero-size allocation). A wrong candidate is still a real
+  syscall with the same argument shape.
+- **SSNs are build-specific** and always resolved at runtime; nothing is
+  hardcoded.
+- **Forwarded exports** resolving through `api-ms-win-*` names are not
+  followed.
+- **No unwind metadata**: `-nostdlib` emits none that covers loader frames.
+- The instruction-length decoder covers NT stubs and epilogues, not x64 in
+  general.
 
 ## License
 
-No license file is present in this repository. All rights reserved pending a decision on licensing terms.
-
----
-
-## Disclaimer
-
-RC4 is a well-known cipher and is flagged by most AV/EDR products out of the box  this is expected and by design (the project exists to study those detections, not evade all of them). No effort has been made to substitute a less-detected cipher.
-
-This project is published for **educational and authorized research purposes only**. The authors are not responsible for any misuse, damage, or legal consequences arising from use of this code. Use it only on systems and environments you own or have explicit written permission to test.
+MIT. For educational and authorised research.

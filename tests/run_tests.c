@@ -3,6 +3,7 @@
 
 void run_pe_tests(int *pass, int *fail);
 void run_cmdline_tests(int *pass, int *fail);
+void run_gate_tests(int *pass, int *fail);
 
 int main(void)
 {
@@ -10,6 +11,9 @@ int main(void)
 
     printf("=== pe tests ===\n");
     run_pe_tests(&pass, &fail);
+
+    printf("=== gate tests ===\n");
+    run_gate_tests(&pass, &fail);
 
     printf("=== cmdline tests ===\n");
     run_cmdline_tests(&pass, &fail);

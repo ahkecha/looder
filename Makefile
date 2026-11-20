@@ -10,11 +10,11 @@ CFLAGS_DBG   := -O0 -g -Wall -Wextra -Werror \
                 -DLOADER_NO_CRT -nostdlib
 CFLAGS_HOST  := -O2 -Wall -Wextra -Werror -DTEST_BUILD
 
-WIN_SRCS  := src/looder.c src/pe.c src/cmdline.c src/payload.c
+WIN_SRCS  := src/looder.c src/pe.c src/gate.c src/cmdline.c src/payload.c
 TEST_SRCS := tests/run_tests.c tests/test_pe.c tests/test_cmdline.c \
-             src/pe.c src/cmdline.c
+             tests/test_gate.c src/pe.c src/cmdline.c src/gate.c
 
-.PHONY: all debug trace test clean names_enc.h
+.PHONY: all debug trace test clean demo names_enc.h
 
 all: looder.exe
 
@@ -43,6 +43,10 @@ trace: $(WIN_SRCS)
 	fi
 	python3 src/encgen.py > src/names_enc.h
 	$(CC_WIN) $(CFLAGS_TRACE) -Isrc -o looder_trace.exe $(WIN_SRCS)
+
+demo:
+	python3 tools/make_demo.py
+	$(MAKE) all
 
 test: $(TEST_SRCS)
 	$(CC_HOST) $(CFLAGS_HOST) -Isrc -o tests/run_tests $(TEST_SRCS)

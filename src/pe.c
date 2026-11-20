@@ -120,37 +120,36 @@ static int str_bounded(const u8 *s, const u8 *image_end)
     return 0;
 }
 
-ptr resolve_function(ptr mod, DWORD fn_hash)
+/* ================================================================== */
+/* Export directory access                                              */
+/* ================================================================== */
+
+/*
+ * Validate a PE image and hand back its export directory.  Shared by
+ * resolve_function() and the gate table builder, so both parse the exact
+ * same bounded fields.
+ */
+int pe_export_dir(ptr mod, MY_EXPORT_DIRECTORY **ed_out, DWORD *image_size_out,
+                  DWORD *dir_start_out, DWORD *dir_size_out)
 {
     MY_DOS_HEADER       *dos;
     MY_NT_HEADERS       *nt;
     MY_EXPORT_DIRECTORY *ed;
     DWORD                image_size;
-    DWORD                dir_start, dir_size, dir_end;
-    DWORD               *fa, *fn_names;
-    u16                 *fo;
-    const u8            *image_end;
-    DWORD                i;
+    DWORD                dir_start, dir_size;
 
-    if (!mod) return 0;
+    if (!mod || !ed_out || !image_size_out) return 0;
     dos = (MY_DOS_HEADER *)mod;
     if (dos->e_magic != MY_DOS_SIGNATURE) return 0;
-
-    /* Bound e_lfanew: must be past the DOS header and within reason */
     if (dos->e_lfanew < (i32)sizeof(MY_DOS_HEADER)) return 0;
     if (dos->e_lfanew > 0x10000) return 0;
 
     nt = (MY_NT_HEADERS *)((u8 *)mod + dos->e_lfanew);
     if (nt->Signature != MY_NT_SIGNATURE) return 0;
 
-    /* Read only the minimum fields needed before we know the declared image size.
-     * e_lfanew is bounded to [sizeof(DOS), 0x10000] so the reads below are at
-     * most ~0x10050 bytes from mod; any valid or synthetic test PE maps that far. */
     image_size = nt->OptionalHeader.SizeOfImage;
     if (!image_size) return 0;
-    image_end  = (const u8 *)mod + image_size;
 
-    /* NT headers must fit within the declared image before reading any other fields */
     {
         DWORD nt_end = (DWORD)dos->e_lfanew + (DWORD)sizeof(MY_NT_HEADERS);
         if (nt_end < (DWORD)dos->e_lfanew || nt_end > image_size) return 0;
@@ -161,27 +160,42 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
     dir_start = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
     dir_size  = nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size;
     if (!dir_start) return 0;
-    /* Check export directory fits inside the image and is large enough */
     if (!rva_ok(dir_start, dir_size, image_size)) return 0;
     if (dir_size < (DWORD)sizeof(MY_EXPORT_DIRECTORY)) return 0;
-    dir_end = dir_start + dir_size;
 
     ed = (MY_EXPORT_DIRECTORY *)((u8 *)mod + dir_start);
     if (!ed->NumberOfNames || !ed->AddressOfNames) return 0;
 
-    /*
-     * Validate the three export arrays fit inside the image.
-     * Division-based: avoids the 32-bit overflow in (count * sizeof(elem)).
-     * We first check the starting RVA, then that count <= remaining / elem_size.
-     */
     if (ed->AddressOfFunctions >= image_size) return 0;
     if (ed->NumberOfFunctions > (image_size - ed->AddressOfFunctions) / (DWORD)sizeof(DWORD)) return 0;
-
     if (ed->AddressOfNames >= image_size) return 0;
     if (ed->NumberOfNames > (image_size - ed->AddressOfNames) / (DWORD)sizeof(DWORD)) return 0;
-
     if (ed->AddressOfNameOrdinals >= image_size) return 0;
     if (ed->NumberOfNames > (image_size - ed->AddressOfNameOrdinals) / (DWORD)sizeof(u16)) return 0;
+
+    *ed_out         = ed;
+    *image_size_out = image_size;
+    *dir_start_out  = dir_start;
+    *dir_size_out   = dir_size;
+    return 1;
+}
+
+ptr resolve_function(ptr mod, DWORD fn_hash)
+{
+    MY_EXPORT_DIRECTORY *ed;
+    DWORD                image_size;
+    DWORD                dir_start, dir_end;
+    DWORD               *fa, *fn_names;
+    u16                 *fo;
+    const u8            *image_end;
+    DWORD                i;
+
+    {
+        DWORD dir_size;
+        if (!pe_export_dir(mod, &ed, &image_size, &dir_start, &dir_size)) return 0;
+        dir_end = dir_start + dir_size;
+    }
+    image_end = (const u8 *)mod + image_size;
 
     fa       = (DWORD *)((u8 *)mod + ed->AddressOfFunctions);
     fn_names = (DWORD *)((u8 *)mod + ed->AddressOfNames);
@@ -250,7 +264,8 @@ ptr resolve_function(ptr mod, DWORD fn_hash)
                 h = get_module_by_hash(hash_module_leaf(leaf, leaf_len));
             }
 #else
-            (void)hash_module_leaf; /* suppress unused warning in test builds */
+            (void)leaf; (void)fname;   /* built here, consumed on the Windows path */
+            (void)hash_module_leaf;
 #endif
             if (h) return resolve_function(h, hash_api(fname));
             return 0;
