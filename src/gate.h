@@ -19,22 +19,35 @@
  * The three logically separate phases:
  *
  * 1. Geometry reconstruction (gate_build):
- *    Enumerate Nt* exports, sort by RVA, compute stride (GCD of adjacent
- *    deltas), and derive gap_before values.  This is entirely passive; no
- *    stubs are executed.
+ *    Enumerate Nt* exports, sort by RVA, compute stride (modal adjacent
+ *    delta), and derive gap_before values.  This is entirely passive; no
+ *    stubs are executed.  If the stride cannot be determined reliably
+ *    (have_stride == 0), all gap_before values are set to 0 and gate_fill
+ *    assigns conf=0 / ssn=GATE_BASE_UNKNOWN to every entry.
  *
  * 2. Absolute calibration (gate_vote_base / gate_calibrate):
  *    Each clean stub contributes a candidate base:
  *      candidate = own_ssn - i - sum(gap_before[0..i])
  *    A majority vote over all clean anchors establishes the absolute base.
  *    When all stubs are hooked, gate_calibrate() pins the base from a live
- *    probe result.  Contradictory evidence (split vote) leaves have_base=0
- *    and all entries get conf=0.
+ *    probe result.  Contradictory evidence (split vote) leaves
+ *    base_prov=GATE_BASE_NONE and all entries get conf=0.
  *
  * 3. Validation (GateVerify in looder.c):
- *    Each entry used by the loader is independently validated by executing
- *    the reconstructed SSN and checking the kernel's response.  An
- *    ambiguous probe result is documented and treated as corroboration only.
+ *    Each entry used by the loader is independently probed by executing
+ *    the reconstructed SSN and checking the kernel's response.  A
+ *    matching probe result corroborates the geometric model but does NOT
+ *    constitute independent cryptographic proof (probe ambiguity).
+ *
+ * Stride ambiguity:
+ *    RVA delta D is consistent with both stride=D (no missing slots) and
+ *    stride=D/k (k-1 missing slots per pair).  This ambiguity is resolved
+ *    by the majority vote over anchor immediate values: clean stub SSNs
+ *    vote for a consistent model, and the winning base implicitly selects
+ *    the correct stride interpretation.  If fewer than
+ *    GATE_MIN_ANCHORS_FOR_STRIDE clean anchors agree on a base, the
+ *    geometry is classified as ambiguous (base_prov=GATE_BASE_SINGLE or
+ *    GATE_BASE_NONE).
  *
  * Threat model:
  * - Prefix hooks (overwriting the first 5 bytes of a stub): tolerated.
@@ -65,21 +78,28 @@
 #define GATE_STUB_SCAN    64   /* max bytes from stub start to syscall;ret */
 #define GATE_PROBE_RANGE  32   /* ±range for the all-hooked probe search */
 
+/* Minimum number of agreeing clean anchors to classify the base as
+ * GATE_BASE_CONSENSUS.  Fewer than this yields GATE_BASE_SINGLE. */
+#define GATE_MIN_ANCHORS_FOR_STRIDE 3
+
 /*
  * Confidence codes.  These are the only values gate_fill() assigns to e->conf.
  * Any entry with conf < GATE_CONF_MIN must not be used.
  *
  *   GATE_CONF_PROVEN    — own anchor; own_ssn agrees with the consensus model.
  *                         The SSN was derived from the stub and confirmed by
- *                         the majority vote.
+ *                         the majority vote.  Capped at GATE_CONF_ONE_SIDE
+ *                         when base_prov == GATE_BASE_SINGLE.
  *   GATE_CONF_BRACKETED — no own anchor; bracketed by two PROVEN anchors whose
  *                         predictions agree with each other and with the model.
  *   GATE_CONF_ONE_SIDE  — adjacent to exactly one PROVEN anchor; model is
- *                         consistent with that anchor.
+ *                         consistent with that anchor.  Also the maximum
+ *                         confidence permitted when base_prov==GATE_BASE_SINGLE.
  *   GATE_CONF_BASE_ONLY — model only; no nearby proven anchor.  Usable if
  *                         the base is well-established by many clean anchors,
  *                         but weaker evidence than ONE_SIDE.
- *   0                   — no base established, or anchor disagrees with model.
+ *   0                   — no base established, or stride invalid, or anchor
+ *                         disagrees with model.
  *                         SSN is set to GATE_BASE_UNKNOWN; never usable.
  */
 #define GATE_CONF_PROVEN     100
@@ -87,6 +107,19 @@
 #define GATE_CONF_ONE_SIDE    85
 #define GATE_CONF_BASE_ONLY   70
 #define GATE_CONF_MIN         50   /* minimum acceptable confidence for use */
+
+/*
+ * Base provenance: how the absolute base was established.
+ * Callers should treat GATE_BASE_SINGLE reconstructions with less trust
+ * than GATE_BASE_CONSENSUS or GATE_BASE_PROBED ones; gate_fill() enforces
+ * this by capping confidence at GATE_CONF_ONE_SIDE for SINGLE.
+ */
+typedef enum {
+    GATE_BASE_NONE      = 0,  /* no base established */
+    GATE_BASE_SINGLE    = 1,  /* single uncorroborated anchor */
+    GATE_BASE_CONSENSUS = 2,  /* strict majority vote */
+    GATE_BASE_PROBED    = 3,  /* established by live kernel probe */
+} GATE_BASE_PROV;
 
 typedef struct {
     DWORD       name_hash;
@@ -98,16 +131,20 @@ typedef struct {
     u8          syscall_off; /* byte offset of `syscall` from stub start */
     u8          own;         /* 1 = stub parses cleanly; own_ssn is from the imm32 */
     u8          conf;        /* see GATE_CONF_* above */
+    /* 1 = this entry's SSN was corroborated by a live kernel probe;
+     * does NOT guarantee unique identity (probe ambiguity applies). */
+    u8          probed;
 } GATE_ENTRY;
 
 typedef struct {
-    GATE_ENTRY e[GATE_MAX];
-    ptr        mod;
-    u32        count;
-    u32        stride;
-    u32        base;
-    u8         have_base;    /* 0 = no base established; all conf values are 0 */
-    u32        anchors;      /* number of entries with own=1 */
+    GATE_ENTRY   e[GATE_MAX];
+    ptr          mod;
+    u32          count;
+    u32          stride;
+    u32          base;
+    GATE_BASE_PROV base_prov;  /* provenance of the established base */
+    u8           have_stride;  /* 0 = stride unknown/invalid; all conf values are 0 */
+    u32          anchors;      /* number of entries with own=1 */
 } GATE;
 
 /*
@@ -116,8 +153,11 @@ typedef struct {
  * 0 when the image cannot be modelled (too few entries, irregular stride,
  * or contradictory anchor evidence).
  *
- * Contradictory evidence (split majority vote) leaves have_base=0; all
- * entries get conf=0 and must not be used.
+ * When have_stride == 0, all gap_before values are set to 0 and gate_fill
+ * assigns conf=0 / ssn=GATE_BASE_UNKNOWN to every entry.
+ *
+ * Contradictory evidence (split majority vote) leaves base_prov=GATE_BASE_NONE;
+ * all entries get conf=0 and must not be used.
  *
  * Pure memory reads: safe to run from a host test against a synthetic image.
  */
@@ -135,12 +175,22 @@ int gate_find(const GATE *g, DWORD name_hash);
  *   base = true_ssn - idx - sum(gap_before[0..idx])
  *
  * This includes gap_before[idx] in the sum.
+ *
+ * prov records how the base was obtained so callers and gate_fill can
+ * apply the appropriate trust level.
  */
-int gate_calibrate(GATE *g, int idx, u32 true_ssn);
+int gate_calibrate(GATE *g, int idx, u32 true_ssn, GATE_BASE_PROV prov);
 
 /*
  * Recompute SSNs and confidence values from the current base.  Called by
  * gate_build() and gate_calibrate(); exposed for tests.
+ *
+ * When have_stride == 0 or base_prov == GATE_BASE_NONE, every entry
+ * receives conf=0 and ssn=GATE_BASE_UNKNOWN.
+ *
+ * When base_prov == GATE_BASE_SINGLE, all conf values are additionally
+ * capped at GATE_CONF_ONE_SIDE to prevent single-anchor reconstructions
+ * from silently appearing as fully proven.
  */
 void gate_fill(GATE *g);
 

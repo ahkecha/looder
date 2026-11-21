@@ -61,56 +61,56 @@ static void sort_by_rva(GATE_ENTRY *a, u32 n)
 /* ---- stride inference ---------------------------------------------- */
 
 /*
- * Modal stride: the most common positive RVA delta.
+ * Compute and validate the primitive stride.
+ *
+ * Uses the modal delta as the stride candidate.  The modal is computed over
+ * deltas in [1, 511]; deltas outside that range are ignored.  Requires at
+ * least GATE_MIN_VALID_PAIRS valid pairs before accepting any mode.
  *
  * On ntdll, Nt* stubs are padded to a fixed stride (16 or 32 bytes on
  * all shipped builds).  Most adjacent pairs have delta == stride (no gap),
- * and pairs spanning a missing syscall have delta == 2*stride (one gap).
+ * and pairs spanning a missing syscall have delta == k*stride (k-1 gaps).
  * The mode therefore reliably recovers the primitive stride.
  *
- * The histogram covers deltas 1..511; deltas outside that range are
- * ignored (they would be non-standard stubs or huge gaps).
+ * Validates that all observed deltas are within stride/4 of a multiple.
+ * This catches tables with truly irregular spacing while tolerating a small
+ * number of outliers (at most GATE_STRIDE_MAX_BAD) caused by unusual
+ * non-syscall Nt* entries.
+ *
+ * Returns 0 if:
+ *   - fewer than GATE_MIN_VALID_PAIRS valid adjacent pairs exist
+ *   - the modal delta is 0 or below GATE_STRIDE_MIN
+ *   - more than GATE_STRIDE_MAX_BAD deltas are non-multiples of the mode
+ *
+ * On a tie for most-common delta, the smallest value wins (most conservative
+ * stride interpretation).
  */
-static u32 modal_stride(const GATE_ENTRY *a, u32 n)
+#define GATE_STRIDE_MIN        8
+#define GATE_STRIDE_MAX     4096
+#define GATE_STRIDE_MAX_BAD    4   /* tolerate this many non-conforming deltas */
+#define GATE_MIN_VALID_PAIRS   3   /* minimum valid adjacent pairs for a reliable mode */
+
+static u32 compute_stride(const GATE_ENTRY *a, u32 n)
 {
     u16 hist[512];
-    u32 i, best = 0, best_count = 0;
+    u32 i, mode, tol, bad = 0, valid_pairs = 0, best_count = 0;
+
+    if (n < 2) return 0;
 
     for (i = 0; i < 512; i++) hist[i] = 0;
     for (i = 0; i + 1 < n; i++) {
         u32 d = a[i + 1].rva - a[i].rva;
-        if (d && d < 512) hist[d]++;
+        if (d && d < 512) { hist[d]++; valid_pairs++; }
     }
-    for (i = 1; i < 512; i++)
-        if (hist[i] > best_count) { best_count = hist[i]; best = i; }
-    return best;
-}
 
-/*
- * Compute and validate the primitive stride.
- *
- * Uses the modal delta as the stride candidate, then validates that all
- * observed deltas are within stride/4 of a multiple.  This catches tables
- * with truly irregular spacing while tolerating a small number of outliers
- * (at most GATE_STRIDE_MAX_BAD) caused by unusual non-syscall Nt* entries.
- *
- * Returns 0 if the geometry is too irregular to model reliably.
- *
- * Note: the GCD approach would also work for tables where all deltas are
- * exact multiples of the stride, but it returns a sub-stride (e.g. 16
- * instead of 32) when even a few 16-byte-aligned entries are present.
- * Modal is more robust for real ntdll images.
- */
-#define GATE_STRIDE_MIN      8
-#define GATE_STRIDE_MAX   4096
-#define GATE_STRIDE_MAX_BAD  4   /* tolerate this many non-conforming deltas */
+    if (valid_pairs < GATE_MIN_VALID_PAIRS) return 0;
 
-static u32 compute_stride(const GATE_ENTRY *a, u32 n)
-{
-    u32 i, mode, tol, bad = 0;
+    /* Find mode; ascending iteration gives smallest delta on tie */
+    mode = 0;
+    for (i = 1; i < 512; i++) {
+        if (hist[i] > best_count) { best_count = hist[i]; mode = i; }
+    }
 
-    if (n < 2) return 0;
-    mode = modal_stride(a, n);
     if (!mode || mode < GATE_STRIDE_MIN) return 0;
 
     /* Validate: each delta must be within stride/4 of a multiple */
@@ -141,9 +141,12 @@ static u32 compute_stride(const GATE_ENTRY *a, u32 n)
  * The histogram covers bases 0..GATE_BASE_HIST-1; anchors implying a base
  * outside that range are skipped (a forged imm32 could produce any value).
  *
- * A clear majority is required: the winning base must have >= ceil(total/2)
- * votes.  When anchors disagree, have_base is left 0 so gate_fill assigns
- * conf=0 to all entries.
+ * When total < GATE_MIN_ANCHORS_FOR_STRIDE, the base is accepted but marked
+ * GATE_BASE_SINGLE (a single uncorroborated anchor).
+ *
+ * A clear majority is required for GATE_BASE_CONSENSUS: the winning base
+ * must have > total/2 votes.  When anchors disagree, base_prov is left
+ * GATE_BASE_NONE so gate_fill assigns conf=0 to all entries.
  */
 #define GATE_BASE_HIST 1024
 
@@ -177,10 +180,20 @@ static int gate_vote_base(GATE *g)
         }
     }
 
-    if (!total) { g->have_base = 0; return 0; }
+    if (!total) { g->base_prov = GATE_BASE_NONE; return 0; }
 
     for (j = 0; j < GATE_BASE_HIST; j++) {
         if (hist[j] > best_count) { best_count = hist[j]; best_base = j; }
+    }
+
+    if ((u32)total < GATE_MIN_ANCHORS_FOR_STRIDE) {
+        /* Too few anchors for a reliable majority: accept the best candidate
+         * but mark as SINGLE (uncorroborated). */
+        GDBG("gate_vote_base: %d anchor(s), accepting base %u as SINGLE\n",
+             total, best_base);
+        g->base     = best_base;
+        g->base_prov = GATE_BASE_SINGLE;
+        return 1;
     }
 
     /*
@@ -189,21 +202,15 @@ static int gate_vote_base(GATE *g)
      * table is split (e.g., half say base=0, half say base=5) we refuse
      * rather than guess.
      */
-    if ((u32)total < 2) {
-        /* Single anchor: accept it unconditionally (no vote to split). */
-        g->base = best_base;
-        g->have_base = 1;
-        return 1;
-    }
     if (best_count * 2 <= (u32)total) {
         GDBG("gate_vote_base: no majority (%u / %d), refusing base\n",
              best_count, total);
-        g->have_base = 0;
+        g->base_prov = GATE_BASE_NONE;
         return 0;
     }
 
-    g->base = best_base;
-    g->have_base = 1;
+    g->base     = best_base;
+    g->base_prov = GATE_BASE_CONSENSUS;
     return 1;
 }
 
@@ -219,12 +226,13 @@ int gate_build(ptr mod, GATE *g)
     u32                  n = 0;
 
     if (!g) return 0;
-    g->mod       = mod;
-    g->count     = 0;
-    g->stride    = 0;
-    g->base      = 0;
-    g->have_base = 0;
-    g->anchors   = 0;
+    g->mod        = mod;
+    g->count      = 0;
+    g->stride     = 0;
+    g->have_stride = 0;
+    g->base       = 0;
+    g->base_prov  = GATE_BASE_NONE;
+    g->anchors    = 0;
 
     if (!pe_export_dir(mod, &ed, &image_size, &dir_start, &dir_size)) return 0;
 
@@ -284,6 +292,7 @@ int gate_build(ptr mod, GATE *g)
             e->own         = 0;
             e->ssn         = 0;
             e->own_ssn     = 0;
+            e->probed      = 0;
 
             /*
              * A clean stub contributes an anchor for the majority vote.
@@ -307,7 +316,17 @@ int gate_build(ptr mod, GATE *g)
     sort_by_rva(g->e, n);
     g->count  = n;
     g->stride = compute_stride(g->e, n);
-    if (!g->stride) g->stride = 16;   /* fallback; gap accounting unreliable */
+    g->have_stride = g->stride ? 1 : 0;
+
+    if (!g->have_stride) {
+        /* Stride is unknown or unreliable: set all gap_before=0 and bail.
+         * gate_fill() will assign conf=0/GATE_BASE_UNKNOWN to every entry. */
+        GDBG("gate_build: stride invalid, all gap_before=0\n");
+        for (i = 0; i < g->count; i++) g->e[i].gap_before = 0;
+        gate_vote_base(g);  /* still run to surface diagnostic, but fill overrides */
+        gate_fill(g);
+        return (int)g->count;
+    }
 
     /* gaps_before from stride multiples */
     {
@@ -353,15 +372,19 @@ int gate_find(const GATE *g, DWORD name_hash)
  * SSN formula:  SSN(i) = base + i + cum[i]
  *   where cum[i] = sum(gap_before[0..i])
  *
- * Without a base every entry gets conf=0; a low confidence must never
- * be silently promoted to a usable SSN by the caller.
+ * Without a valid stride or base, every entry gets conf=0; a low confidence
+ * must never be silently promoted to a usable SSN by the caller.
+ *
+ * When base_prov == GATE_BASE_SINGLE, all conf values are additionally
+ * capped at GATE_CONF_ONE_SIDE to prevent single-anchor reconstructions
+ * from appearing as fully proven.
  *
  * Confidence codes (see gate.h for the named constants):
  *   GATE_CONF_PROVEN    = 100   own anchor, own_ssn agrees with model
  *   GATE_CONF_BRACKETED =  95   between two proven anchors, both sides agree
  *   GATE_CONF_ONE_SIDE  =  85   adjacent to exactly one proven anchor
  *   GATE_CONF_BASE_ONLY =  70   model only, no nearby anchor
- *   0                           no base established; SSN = GATE_BASE_UNKNOWN
+ *   0                           no base or no stride; SSN = GATE_BASE_UNKNOWN
  */
 void gate_fill(GATE *g)
 {
@@ -378,7 +401,7 @@ void gate_fill(GATE *g)
         cum += e->gap_before;   /* cum = sum(gap_before[0..i]) after this line */
         value = g->base + i + cum;
 
-        if (!g->have_base) {
+        if (!g->have_stride || g->base_prov == GATE_BASE_NONE) {
             e->conf = 0;
             e->ssn  = GATE_BASE_UNKNOWN;
             continue;
@@ -421,10 +444,16 @@ void gate_fill(GATE *g)
                 e->conf = GATE_CONF_BASE_ONLY;
             }
         }
+
+        /* Single-anchor reconstructions: cap confidence at ONE_SIDE.
+         * This prevents a sole uncorroborated anchor from appearing as
+         * fully proven to callers that check conf == GATE_CONF_PROVEN. */
+        if (g->base_prov == GATE_BASE_SINGLE && e->conf > GATE_CONF_ONE_SIDE)
+            e->conf = (u8)GATE_CONF_ONE_SIDE;
     }
 }
 
-int gate_calibrate(GATE *g, int idx, u32 true_ssn)
+int gate_calibrate(GATE *g, int idx, u32 true_ssn, GATE_BASE_PROV prov)
 {
     u32 cum = 0;
     u32 i;
@@ -440,7 +469,7 @@ int gate_calibrate(GATE *g, int idx, u32 true_ssn)
     for (i = 0; i <= (u32)idx; i++) cum += g->e[i].gap_before;
     if (true_ssn < (u32)idx + cum) return 0;   /* overflow-safe reject */
     g->base      = true_ssn - (u32)idx - cum;
-    g->have_base = 1;
+    g->base_prov = prov;
     gate_fill(g);
     return 1;
 }

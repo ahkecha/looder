@@ -1431,7 +1431,8 @@ static int GateVerify(int idx) {
         if (HashName(n) == e->name_hash) { id = n; break; }
     if (id < 0 || !ProbeSpec(id, &fn, &expect)) return e->conf >= GATE_CONF_MIN;
 
-    TRACE("gate: verifying %s idx %d conf %u", e->name ? e->name : "?", idx, e->conf);
+    TRACE("gate: verifying %s idx %d geom_conf %u base_prov %u",
+          e->name ? e->name : "?", idx, e->conf, (u32)g_Gate.base_prov);
 
     for (span = 0; span <= GATE_VERIFY_SPAN; span++) {
         for (j = (span ? idx - span : idx); j <= idx + span; j += (span ? 2 * span : 1)) {
@@ -1441,34 +1442,39 @@ static int GateVerify(int idx) {
             if (st == expect) {
                 u32 true_ssn = g_Gate.e[j].ssn;
                 /*
-                 * When the model's direct prediction matches (span=0), or when
-                 * there is no base yet, anchor idx at the confirmed SSN and
-                 * recompute from there.  Do NOT mark rank j as proven —
-                 * it may be a completely different function.
+                 * A probe hit at span=0 (j==idx) is a direct corroboration:
+                 * we know this entry's SSN with high confidence.  Mark it as
+                 * probed and, if the base is not yet established, calibrate
+                 * from this result.
                  *
-                 * When span>0 with an established base, treat the result as
-                 * corroboration only: the probe confirms one SSN but a false-
-                 * positive could exist (probe ambiguity, finding F).  Silently
-                 * recalibrating from a neighbour hit would shift the entire
-                 * table if the probe returns a non-unique status code.
+                 * A probe hit at span>0 (j!=idx) tells us ONLY that rank j
+                 * returns the expected status for SOME SSN nearby.  It does
+                 * not tell us anything about idx's SSN.  Do not touch idx's
+                 * fields in this case — a false positive (probe ambiguity)
+                 * would shift the entire table.
+                 *
+                 * own is never set here: own=1 means the stub immediate was
+                 * parsed directly by gate_build(), not inferred by a probe.
                  */
-                g_Gate.e[idx].own     = 1;
-                g_Gate.e[idx].own_ssn = true_ssn;
-                if (span == 0 || !g_Gate.have_base) {
-                    gate_calibrate(&g_Gate, idx, true_ssn);
-                } else {
-                    gate_fill(&g_Gate);
+                if (j == idx) {
+                    /* span==0 direct hit: corroborate this entry */
+                    g_Gate.e[idx].probed = 1;
+                    if (g_Gate.base_prov == GATE_BASE_NONE) {
+                        gate_calibrate(&g_Gate, idx, true_ssn, GATE_BASE_PROBED);
+                    } else {
+                        gate_fill(&g_Gate);
+                    }
                 }
                 DecodeName(id, name);
-                TRACE("gate: %s proven at ssn %lu (span %d)", name,
-                      (unsigned long)g_Gate.e[idx].ssn, span);
-                return 1;
+                TRACE("gate: %s geom_conf=%u probe_corr=%d (span %d)",
+                      name, e->conf, (j == idx) ? 1 : 0, span);
+                return e->conf >= GATE_CONF_MIN;
             }
             if (!span) break;
         }
     }
     DecodeName(id, name);
-    TRACE("gate: %s not proven (conf %u)", name, e->conf);
+    TRACE("gate: %s not probe-matched (geom_conf %u)", name, e->conf);
     return e->conf >= GATE_CONF_MIN;
 }
 
@@ -1482,6 +1488,9 @@ static int GateTake(int id, DWORD* ssnOut, ptr* gadgetOut, int required) {
         TRACE("gate: %s below confidence floor (%u)", "entry", g_Gate.e[idx].conf);
         return required ? 0 : 1;
     }
+    TRACE("gate: taking ssn=%lu conf=%u base_prov=%u probed=%u",
+          (unsigned long)g_Gate.e[idx].ssn, g_Gate.e[idx].conf,
+          (u32)g_Gate.base_prov, g_Gate.e[idx].probed);
     *ssnOut  = g_Gate.e[idx].ssn;
     *gadgetOut = gate_syscall_at(&g_Gate, idx);
     return 1;
@@ -1497,7 +1506,7 @@ static int GateInit(void) {
 
     if (!gate_build(g_hNtdll, &g_Gate)) return 0;
 
-    if (!g_Gate.have_base) {
+    if (g_Gate.base_prov == GATE_BASE_NONE) {
         /*
          * No clean stubs: use a live probe to establish the base.
          *
@@ -1535,10 +1544,14 @@ static int GateInit(void) {
                 ssn = (u32)((int)geom_ssn + b);
                 if (ProbeClose(ssn, gate_syscall_at(&g_Gate, idx))
                     == (NTSTATUS)ST_INVALID_HANDLE) {
+                    /* Legitimate: we explicitly use this probe result to
+                     * establish the base anchor for the all-hooked path.
+                     * own=1 is set here as a diagnostic marker even though
+                     * the stub is hooked; own_ssn holds the probed SSN. */
                     g_Gate.e[idx].own     = 1;
                     g_Gate.e[idx].own_ssn = ssn;
-                    gate_calibrate(&g_Gate, idx, ssn);
-                    TRACE("gate: base calibrated at rank %d (base %lu, delta %d)",
+                    gate_calibrate(&g_Gate, idx, ssn, GATE_BASE_PROBED);
+                    TRACE("gate: base calibrated at rank %d (base %lu prov=PROBED delta %d)",
                           idx, (unsigned long)g_Gate.base, b);
                     return 1;
                 }

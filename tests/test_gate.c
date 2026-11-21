@@ -193,7 +193,7 @@ static void test_clean_table(int *pass, int *fail)
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
     CHECK(g.stride == 0x20, "stride=%u", g.stride);
-    CHECK(g.have_base, "have_base=0");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE");
     CHECK(g.base == 0, "base=%u", g.base);
     CHECK(g.anchors == 12, "anchors=%u", g.anchors);
     check_all("clean", 12, 0, 0, pass, fail);
@@ -254,14 +254,14 @@ static void test_nonzero_base(int *pass, int *fail)
     build_image_ex(12, 0x20, 0, 0, 5, NULL);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE");
     CHECK(g.base == 5, "base=%u", g.base);
     check_all("nonzero_base", 12, 5, 0, pass, fail);
 }
 
 /*
  * T6: anchor at rank zero only — hook all stubs except the first one.
- * The vote has exactly one anchor; it must establish the base.
+ * The vote has exactly one anchor; it must establish the base as SINGLE.
  */
 static void test_anchor_at_rank0(int *pass, int *fail)
 {
@@ -270,9 +270,11 @@ static void test_anchor_at_rank0(int *pass, int *fail)
     build_image_ex(12, 0x20, 0, hmask, 0, NULL);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE");
     CHECK(g.base == 0, "base=%u", g.base);
     CHECK(g.anchors == 1, "anchors=%u", g.anchors);
+    /* Single anchor → GATE_BASE_SINGLE; conf capped at ONE_SIDE */
+    CHECK(g.base_prov == GATE_BASE_SINGLE, "base_prov=%d (expected SINGLE)", g.base_prov);
     check_all("anchor_rank0", 12, 0, 0, pass, fail);
 }
 
@@ -280,6 +282,7 @@ static void test_anchor_at_rank0(int *pass, int *fail)
  * T7: anchor far into the table (rank 10 out of 12).
  * This exercises the base-from-anchor formula for a non-zero rank.
  * Bug B: the original code set base = own_ssn[10] = 10, not 0.
+ * With a single anchor the base_prov is SINGLE; conf is capped at ONE_SIDE.
  */
 static void test_anchor_far(int *pass, int *fail)
 {
@@ -289,15 +292,16 @@ static void test_anchor_far(int *pass, int *fail)
     build_image_ex(12, 0x20, 0, hmask, 0, NULL);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0 with anchor at rank 10");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE with anchor at rank 10");
     CHECK(g.base == 0, "base=%u (expected 0 for anchor at rank 10, ssn=10)", g.base);
     /* All entries should reconstruct with correct SSNs */
     check_all("anchor_far", 12, 0, 0, pass, fail);
-    /* The anchor itself should be PROVEN */
+    /* Single anchor → conf capped at GATE_CONF_ONE_SIDE, not PROVEN */
     idx = gate_find(&g, hash_api("NtFake10"));
     if (idx >= 0)
-        CHECK(g.e[idx].conf == GATE_CONF_PROVEN,
-              "anchor_far conf=%u", g.e[idx].conf);
+        CHECK(g.e[idx].conf == GATE_CONF_ONE_SIDE,
+              "anchor_far conf=%u (expected GATE_CONF_ONE_SIDE with single anchor)",
+              g.e[idx].conf);
     else
         CHECK(0, "NtFake10 not found");
 }
@@ -315,7 +319,7 @@ static void test_anchor_far_with_gap(int *pass, int *fail)
     build_image_ex(12, 0x20, gmask, hmask, 0, NULL);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0 with gapped anchor");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE with gapped anchor");
     CHECK(g.base == 0, "base=%u (expected 0)", g.base);
     check_all("anchor_far_gap", 12, 0, gmask, pass, fail);
 }
@@ -334,7 +338,7 @@ static void test_single_forged(int *pass, int *fail)
     build_image_ex(12, 0x20, 0, 0, 0, forged);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0 after single forged");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE after single forged");
     CHECK(g.base == 0, "base=%u after single forged", g.base);
     /* The forged entry should NOT shift all others */
     check_all("single_forged", 12, 0, 0, pass, fail);
@@ -354,14 +358,14 @@ static void test_minority_forged(int *pass, int *fail)
     build_image_ex(12, 0x20, 0, 0, 0, forged);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0 after minority forged");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE after minority forged");
     CHECK(g.base == 0, "base=%u after minority forged", g.base);
     check_all("minority_forged", 12, 0, 0, pass, fail);
 }
 
 /*
  * T11: majority of forged anchors (8 out of 12).
- * The honest minority (4) cannot win.  have_base must be 0.
+ * The honest minority (4) cannot win.  base_prov must be CONSENSUS.
  * This is the key contradiction-rejection test.
  */
 static void test_majority_forged(int *pass, int *fail)
@@ -379,13 +383,13 @@ static void test_majority_forged(int *pass, int *fail)
      * 9 anchors say base=50, 3 say base=0.  The majority wins: base=50.
      * With a true majority (>50%) the vote must resolve to one winner.
      */
-    CHECK(g.have_base, "have_base=0 (majority should win)");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE (majority should win)");
     CHECK(g.base == 50, "base=%u (expected 50 from forged majority)", g.base);
 }
 
 /*
  * T12: contradictory anchors — two equally-sized groups disagree.
- * 6 say base=0, 6 say base=5.  No clear majority → have_base=0.
+ * 6 say base=0, 6 say base=5.  No clear majority → base_prov=NONE.
  */
 static void test_contradictory_anchors(int *pass, int *fail)
 {
@@ -399,14 +403,15 @@ static void test_contradictory_anchors(int *pass, int *fail)
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
     /* Split 6/6: no majority */
-    CHECK(!g.have_base, "have_base=1 despite contradiction (got base=%u)", g.base);
+    CHECK(g.base_prov == GATE_BASE_NONE,
+          "base_prov=%d despite contradiction (expected NONE)", g.base_prov);
     /* All entries should have conf=0 */
     for (i = 0; i < 12; i++)
         CHECK(g.e[i].conf == 0, "e[%d].conf=%u (expected 0, no base)", i, g.e[i].conf);
 }
 
 /*
- * T13: all stubs hooked — gate_build returns a table but have_base=0
+ * T13: all stubs hooked — gate_build returns a table but base_prov=NONE
  * and all entries have conf=0 and ssn=GATE_BASE_UNKNOWN.
  */
 static void test_all_hooked(int *pass, int *fail)
@@ -416,7 +421,7 @@ static void test_all_hooked(int *pass, int *fail)
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
     CHECK(g.anchors == 0, "anchors=%u (expected 0)", g.anchors);
-    CHECK(!g.have_base, "have_base=1 (expected 0)");
+    CHECK(g.base_prov == GATE_BASE_NONE, "base_prov=%d (expected NONE)", g.base_prov);
     for (i = 0; i < 12; i++) {
         CHECK(g.e[i].conf == 0,
               "e[%d].conf=%u (expected 0, no base)", i, g.e[i].conf);
@@ -437,7 +442,7 @@ static void test_calibrate_rank0(int *pass, int *fail)
     idx = gate_find(&g, hash_api("NtFake00"));
     CHECK(idx >= 0, "NtFake00 not found");
     if (idx >= 0) {
-        r = gate_calibrate(&g, idx, 0);
+        r = gate_calibrate(&g, idx, 0, GATE_BASE_PROBED);
         CHECK(r, "calibrate failed");
         CHECK(g.base == 0, "base=%u (expected 0)", g.base);
         check_all("calibrate_rank0", 12, 0, 0, pass, fail);
@@ -457,7 +462,7 @@ static void test_calibrate_rank8(int *pass, int *fail)
     idx = gate_find(&g, hash_api("NtFake08"));
     CHECK(idx >= 0, "NtFake08 not found");
     if (idx >= 0) {
-        r = gate_calibrate(&g, idx, 8);  /* SSN for rank 8 is 8 (no gaps) */
+        r = gate_calibrate(&g, idx, 8, GATE_BASE_PROBED);  /* SSN for rank 8 is 8 (no gaps) */
         CHECK(r, "calibrate failed");
         CHECK(g.base == 0, "base=%u (expected 0)", g.base);
         check_all("calibrate_rank8", 12, 0, 0, pass, fail);
@@ -480,7 +485,7 @@ static void test_calibrate_with_gap(int *pass, int *fail)
     idx = gate_find(&g, hash_api("NtFake06"));
     CHECK(idx >= 0, "NtFake06 not found");
     if (idx >= 0) {
-        r = gate_calibrate(&g, idx, 7);  /* SSN for entry 6 with 1 gap = 7 */
+        r = gate_calibrate(&g, idx, 7, GATE_BASE_PROBED);  /* SSN for entry 6 with 1 gap = 7 */
         CHECK(r, "calibrate failed");
         CHECK(g.base == 0, "base=%u (expected 0 with gap at entry 6)", g.base);
         check_all("calibrate_gap", 12, 0, gmask, pass, fail);
@@ -498,7 +503,7 @@ static void test_partial_hook(int *pass, int *fail)
     build_image_ex(12, 0x20, 0, hmask, 0, NULL);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(g.have_base, "have_base=0 after partial hook");
+    CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE after partial hook");
     CHECK(g.base == 0, "base=%u", g.base);
     CHECK(g.anchors == 8, "anchors=%u (expected 8)", g.anchors);
     check_all("partial_hook", 12, 0, 0, pass, fail);
@@ -541,42 +546,41 @@ static void test_non_syscall_nt(int *pass, int *fail)
 }
 
 /*
- * T20: irregular RVA spacing — one entry has a delta that is not a
- * multiple of the stride.  With GATE_STRIDE_MAX_BAD=4, up to 4 bad
- * deltas are tolerated.  With 5+ bad deltas (of 11 pairs), the stride
- * is rejected and falls back to 16.  We test that the build still
- * returns all entries (fallback, not hard failure) but cannot guarantee
- * correct SSNs.  The key invariant: conf does not exceed the minimum
- * threshold when geometry is unreliable.
+ * T20: irregular RVA spacing — entries displaced so that bad deltas exceed
+ * GATE_STRIDE_MAX_BAD=4.  The stride is rejected (have_stride=0) and
+ * gate_fill assigns conf=0 / ssn=GATE_BASE_UNKNOWN to every entry.
  *
- * We do NOT check SSNs here because the fallback stride is unreliable.
+ * We displace odd entries by 12 bytes, creating alternating deltas of 44
+ * and 20 against a natural stride of 32.  With mode=32 and tol=8, both
+ * 44 (rem=12>8 and 12<24) and 20 (rem=20>8 and 20<24) are bad.  Displacing
+ * entries 1,3,5 creates 6 bad deltas out of 11 — above the threshold of 4.
  */
 static void test_irregular_spacing(int *pass, int *fail)
 {
-    int r;
+    int r, i;
     build_image(12, 0);
-    /* Displace entries 1,3,5,7,9 by 4 bytes (not a multiple of stride 32) */
+    /* Displace entries 1,3,5 by 12 bytes (not a multiple of stride 32) */
     {
         DWORD *fa = (DWORD *)(g_img + 0x1D8);
-        int i;
-        for (i = 0; i < 12; i++) {
-            if (i % 2 == 1) {
-                u32 old_rva = fa[i];
-                u32 new_rva = old_rva + 4;
-                /* Copy stub to new location */
-                memcpy(g_img + new_rva, g_img + old_rva, 16);
-                fa[i] = new_rva;
-            }
+        for (i = 1; i <= 5; i += 2) {
+            u32 old_rva = fa[i];
+            u32 new_rva = old_rva + 12;
+            /* Copy stub to new location, clear old location */
+            memcpy(g_img + new_rva, g_img + old_rva, 16);
+            memset(g_img + old_rva, 0, 11);
+            fa[i] = new_rva;
         }
     }
     r = gate_build((ptr)g_img, &g);
-    /*
-     * With 5+ bad deltas out of 11 pairs the stride computation falls
-     * back to 16; gate_build still returns the entry count since the
-     * fallback is used.
-     */
     CHECK(r > 0, "gate_build returned %d (expected > 0)", r);
-    /* Cannot assert SSN correctness with an irregular table */
+    /* Invalid stride → have_stride=0 → all entries must have conf=0 */
+    CHECK(!g.have_stride, "have_stride=%u (expected 0 for irregular spacing)", g.have_stride);
+    for (i = 0; i < r; i++) {
+        CHECK(g.e[i].conf == 0,
+              "e[%d].conf=%u (expected 0, invalid stride)", i, g.e[i].conf);
+        CHECK(g.e[i].ssn == GATE_BASE_UNKNOWN,
+              "e[%d].ssn=%u (expected GATE_BASE_UNKNOWN)", i, g.e[i].ssn);
+    }
 }
 
 /*
@@ -667,11 +671,11 @@ static void test_find_unknown(int *pass, int *fail)
 static void test_calibrate_underflow(int *pass, int *fail)
 {
     int r;
-    build_image(12, 1);  /* all hooked so have_base=0 */
+    build_image(12, 1);  /* all hooked so base_prov=NONE */
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
     /* Entry 8 has rank 8 and no gaps; asking for SSN=1 implies base = 1-8 = negative */
-    r = gate_calibrate(&g, 8, 1);
+    r = gate_calibrate(&g, 8, 1, GATE_BASE_PROBED);
     CHECK(r == 0, "calibrate underflow should return 0 (got %d)", r);
 }
 
@@ -685,12 +689,267 @@ static void test_no_base_no_conf(int *pass, int *fail)
     build_image(12, 1);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "gate_build returned %d", r);
-    CHECK(!g.have_base, "have_base=1 (all stubs hooked)");
+    CHECK(g.base_prov == GATE_BASE_NONE, "base_prov=%d (all stubs hooked)", g.base_prov);
     for (i = 0; i < 12; i++) {
         CHECK(g.e[i].conf < GATE_CONF_MIN,
               "e[%d].conf=%u is above GATE_CONF_MIN despite no base",
               i, g.e[i].conf);
     }
+}
+
+/* ================================================================== */
+/* Issue A regression tests — stride validity                         */
+/* ================================================================== */
+
+/*
+ * T28: stride 16 is accepted and have_stride=1.
+ */
+static void test_stride_valid_16(int *pass, int *fail)
+{
+    int r;
+    build_image_ex(12, 0x10, 0, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_stride, "have_stride=0 for valid stride 16");
+    CHECK(g.stride == 0x10, "stride=%u (expected 16)", g.stride);
+    check_all("stride_valid_16", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T29: stride 32 is accepted and have_stride=1.
+ */
+static void test_stride_valid_32(int *pass, int *fail)
+{
+    int r;
+    build_image_ex(12, 0x20, 0, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_stride, "have_stride=0 for valid stride 32");
+    CHECK(g.stride == 0x20, "stride=%u (expected 32)", g.stride);
+    check_all("stride_valid_32", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T30: missing slots (gaps) do not invalidate the stride.
+ */
+static void test_stride_missing_slots(int *pass, int *fail)
+{
+    u32 gmask = (1u << 2) | (1u << 5) | (1u << 9);
+    int r;
+    build_image_ex(12, 0x20, gmask, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_stride, "have_stride=0 for valid stride with gaps");
+    CHECK(g.stride == 0x20, "stride=%u", g.stride);
+    check_all("stride_missing_slots", 12, 0, gmask, pass, fail);
+}
+
+/*
+ * T31: many consecutive missing slots do not invalidate the stride.
+ */
+static void test_stride_many_missing(int *pass, int *fail)
+{
+    u32 gmask = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7);
+    int r;
+    build_image_ex(12, 0x20, gmask, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_stride, "have_stride=0 for valid stride (many consecutive gaps)");
+    check_all("stride_many_missing", 12, 0, gmask, pass, fail);
+}
+
+/*
+ * T32: a single bad delta (within GATE_STRIDE_MAX_BAD=4) is tolerated.
+ * Displacing entry 5 by 12 bytes creates 2 bad deltas (pairs 4→5 and 5→6).
+ */
+static void test_stride_one_bad_delta(int *pass, int *fail)
+{
+    int r;
+    DWORD *fa;
+    build_image_ex(12, 0x20, 0, 0, 0, NULL);
+    fa = (DWORD *)(g_img + 0x1D8);
+    {
+        u32 old_rva = fa[5];
+        u32 new_rva = old_rva + 12;
+        memcpy(g_img + new_rva, g_img + old_rva, 16);
+        memset(g_img + old_rva, 0, 11);
+        fa[5] = new_rva;
+    }
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_stride, "have_stride=0 with 2 bad deltas (should pass, threshold=4)");
+}
+
+/*
+ * T33: more than GATE_STRIDE_MAX_BAD bad deltas → stride rejected.
+ * Displacing entries 1,3,5 by 12 bytes creates 6 bad deltas against
+ * mode=32, which exceeds the threshold of 4.
+ */
+static void test_stride_many_bad_deltas(int *pass, int *fail)
+{
+    int r, i;
+    DWORD *fa;
+    build_image_ex(12, 0x20, 0, 0, 0, NULL);
+    fa = (DWORD *)(g_img + 0x1D8);
+    for (i = 1; i <= 5; i += 2) {
+        u32 old_rva = fa[i];
+        u32 new_rva = old_rva + 12;
+        memcpy(g_img + new_rva, g_img + old_rva, 16);
+        memset(g_img + old_rva, 0, 11);
+        fa[i] = new_rva;
+    }
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r > 0, "gate_build returned %d", r);
+    CHECK(!g.have_stride,
+          "have_stride=%u (expected 0 for >4 bad deltas)", g.have_stride);
+}
+
+/*
+ * T34: all deltas are out of the [1,511] histogram range (stride=512)
+ * → fewer than GATE_MIN_VALID_PAIRS valid pairs → stride rejected.
+ */
+static void test_stride_no_valid_modal(int *pass, int *fail)
+{
+    int r;
+    build_image_ex(12, 0x200, 0, 0, 0, NULL);  /* 0x200=512: d >= 512, excluded */
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(!g.have_stride,
+          "have_stride=%u (expected 0: no valid pairs in histogram)", g.have_stride);
+}
+
+/*
+ * T35: invalid stride → gate_fill produces conf=0 / ssn=GATE_BASE_UNKNOWN.
+ */
+static void test_stride_invalid_produces_no_ssn(int *pass, int *fail)
+{
+    int r, i;
+    DWORD *fa;
+    build_image_ex(12, 0x20, 0, 0, 0, NULL);
+    fa = (DWORD *)(g_img + 0x1D8);
+    /* Create >4 bad deltas */
+    for (i = 1; i <= 5; i += 2) {
+        u32 old_rva = fa[i];
+        u32 new_rva = old_rva + 12;
+        memcpy(g_img + new_rva, g_img + old_rva, 16);
+        memset(g_img + old_rva, 0, 11);
+        fa[i] = new_rva;
+    }
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r > 0, "gate_build returned %d", r);
+    CHECK(!g.have_stride, "have_stride not 0 for invalid stride");
+    for (i = 0; i < r; i++) {
+        CHECK(g.e[i].conf == 0,
+              "e[%d].conf=%u (expected 0, invalid stride)", i, g.e[i].conf);
+        CHECK(g.e[i].ssn == GATE_BASE_UNKNOWN,
+              "e[%d].ssn=%u (expected GATE_BASE_UNKNOWN)", i, g.e[i].ssn);
+    }
+}
+
+/* ================================================================== */
+/* Issue B regression tests — probe semantics                         */
+/* ================================================================== */
+
+/*
+ * T36: gate_calibrate must NOT set own=1; only gate_build sets own.
+ * Simulates the host-side logic: calibrate from a probe result and verify
+ * that own stays 0 for the calibrated entry (gate_build never saw a clean
+ * stub for it, since we used all-hooked).
+ */
+static void test_probe_does_not_set_own(int *pass, int *fail)
+{
+    int r, idx;
+    build_image(12, 1);  /* all stubs hooked */
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    idx = gate_find(&g, hash_api("NtFake05"));
+    CHECK(idx >= 0, "NtFake05 not found");
+    if (idx >= 0) {
+        int cr = gate_calibrate(&g, idx, 5, GATE_BASE_PROBED);
+        CHECK(cr, "gate_calibrate failed");
+        /* own must remain 0: not set by gate_calibrate, only by gate_build */
+        CHECK(g.e[idx].own == 0,
+              "own=%u (must be 0 after calibrate, only gate_build sets own)",
+              g.e[idx].own);
+        /* Base is established by the calibration */
+        CHECK(g.base_prov != GATE_BASE_NONE, "base_prov=NONE after calibrate");
+        CHECK(g.base_prov == GATE_BASE_PROBED,
+              "base_prov=%d (expected GATE_BASE_PROBED)", g.base_prov);
+    }
+}
+
+/* ================================================================== */
+/* Issue C regression tests — single-anchor trust level               */
+/* ================================================================== */
+
+/*
+ * T37: single anchor → base_prov=SINGLE, max conf capped at ONE_SIDE.
+ * With only one clean stub, the conf for every entry must be ≤ ONE_SIDE.
+ */
+static void test_single_anchor_capped_conf(int *pass, int *fail)
+{
+    int r, i;
+    /* Only entry 5 is clean, all others hooked → single anchor */
+    u32 hmask = (u32)(((1u << 12) - 1) ^ (1u << 5));
+    build_image_ex(12, 0x20, 0, hmask, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.base_prov == GATE_BASE_SINGLE,
+          "base_prov=%d (expected SINGLE for one anchor)", g.base_prov);
+    CHECK(g.base == 0, "base=%u", g.base);
+    for (i = 0; i < 12; i++) {
+        CHECK(g.e[i].conf <= GATE_CONF_ONE_SIDE,
+              "e[%d].conf=%u (expected <= GATE_CONF_ONE_SIDE=%u with single anchor)",
+              i, g.e[i].conf, (unsigned)GATE_CONF_ONE_SIDE);
+    }
+}
+
+/* ================================================================== */
+/* Issue D regression tests — stride ambiguity                        */
+/* ================================================================== */
+
+/*
+ * T38: stride ambiguity resolved by anchor votes.
+ *
+ * Both images have the same RVA layout (12 entries separated by 64 bytes),
+ * so they are geometrically identical.  The disambiguation comes from the
+ * anchor immediates:
+ *
+ * Case 1 (stride=64, no gaps):  SSNs are 0,1,2,...,11.
+ *   Each anchor implies candidate_base = i - i = 0.  Unanimous → CONSENSUS.
+ *
+ * Case 2 (stride=32, gap before every entry after first):  SSNs are 0,2,4,...
+ *   With stride inferred as 64 (same modal), gap_before=0 for all.
+ *   Each anchor implies candidate_base = 2i - i = i (different for each i).
+ *   No majority → base_prov=NONE (contradictory votes).
+ *
+ * This demonstrates that the anchor vote correctly selects the right model
+ * even when the RVA pattern alone is geometrically ambiguous.
+ */
+static void test_stride_ambiguity_resolved_by_anchors(int *pass, int *fail)
+{
+    int r, i;
+
+    /* Case 1: stride=64, no gaps — SSNs 0,1,...,11 */
+    build_image_ex(12, 64, 0, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "case1 gate_build returned %d", r);
+    CHECK(g.base_prov == GATE_BASE_CONSENSUS,
+          "case1 base_prov=%d (expected CONSENSUS)", g.base_prov);
+    CHECK(g.base == 0, "case1 base=%u (expected 0)", g.base);
+    check_all("stride_ambig_case1", 12, 0, 0, pass, fail);
+
+    /* Case 2: stride=32, gap before every entry — same RVAs, SSNs 0,2,4,... */
+    {
+        u32 all_gaps = 0;
+        for (i = 1; i < 12; i++) all_gaps |= (1u << (unsigned)i);
+        build_image_ex(12, 32, all_gaps, 0, 0, NULL);
+    }
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "case2 gate_build returned %d", r);
+    /* Each anchor votes for a different base → no majority */
+    CHECK(g.base_prov == GATE_BASE_NONE,
+          "case2 base_prov=%d (expected NONE, contradictory votes)", g.base_prov);
 }
 
 /* ================================================================== */
@@ -726,4 +985,19 @@ void run_gate_tests(int *pass, int *fail)
     test_find_unknown(pass, fail);
     test_calibrate_underflow(pass, fail);
     test_no_base_no_conf(pass, fail);
+    /* Issue A: stride validity */
+    test_stride_valid_16(pass, fail);
+    test_stride_valid_32(pass, fail);
+    test_stride_missing_slots(pass, fail);
+    test_stride_many_missing(pass, fail);
+    test_stride_one_bad_delta(pass, fail);
+    test_stride_many_bad_deltas(pass, fail);
+    test_stride_no_valid_modal(pass, fail);
+    test_stride_invalid_produces_no_ssn(pass, fail);
+    /* Issue B: probe semantics */
+    test_probe_does_not_set_own(pass, fail);
+    /* Issue C: single-anchor trust */
+    test_single_anchor_capped_conf(pass, fail);
+    /* Issue D: stride ambiguity */
+    test_stride_ambiguity_resolved_by_anchors(pass, fail);
 }

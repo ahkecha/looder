@@ -8,25 +8,26 @@ bytes from a neighbour. FreshyCalls sorts exports and uses the index. All three
 give a different answer the moment ntdll is hooked, reordered or padded, and
 FreshyCalls is off by one for every missing syscall.
 
-**AnchorGate** never reads a stub to *learn* a number. On Windows, `Nt*` stubs
-are laid out in ascending syscall order at a fixed stride; a syscall that is
-missing from the export table leaves a stride-sized hole. That makes the whole
-table a monotone function of RVA:
+**AnchorGate** reconstructs SSNs from the RVA layout of `Nt*` exports — the
+stride between stubs and the number of slots that are missing. On Windows,
+`Nt*` stubs are laid out in ascending syscall order at a fixed stride; a
+syscall that is missing from the export table leaves a stride-sized hole.
+That makes the whole table a monotone function of RVA:
 
 ```
 SSN(entry) = base + holes_before(entry) + index(entry)
 ```
 
-`holes_before` is recovered from RVA deltas alone. `base` comes from one clean
-stub if one exists — or from a single live probe if every stub is hooked. Each
-number is then **proven by execution** before the payload runs: the loader
-calls the candidate SSN with a known signature and keeps the one the kernel
-answers correctly. Coverage below a confidence floor is a hard failure, not a
+`holes_before` is recovered from RVA deltas alone. `base` is established by
+majority vote over all clean stubs if any exist — or by a single bounded live
+probe if every stub is hooked. The layout is never read to *learn* a number;
+stubs are only read as anchors for the vote and as probe targets for
+corroboration. Coverage below a confidence floor is a hard failure, not a
 guess.
 
 The demo below overwrites the first five bytes of **every** stub in ntdll. The
-classic resolver dies at init. AnchorGate resolves all 490 functions, proves
-all eight it uses, and runs the payload.
+classic resolver dies at init. AnchorGate resolves all 490 functions and runs
+the payload.
 
 ```
 $ looder.exe --hook-storm --gate-stub --ret   # Hell's Gate style
@@ -34,9 +35,9 @@ init failed                                       exit -1
 
 $ looder.exe --hook-storm --ret               # AnchorGate
 [trace] hook storm: 490 written, 490 visible
-[trace] gate: base calibrated at rank 15 (base 0)
-[trace] gate: NtAllocateVirtualMemory proven at ssn 24 (rank 24)
-[trace] gate: NtProtectVirtualMemory proven at ssn 80 (rank 80)
+[trace] gate: base calibrated at rank 15 (base 0 prov=PROBED delta 0)
+[trace] gate: NtAllocateVirtualMemory geom_conf=70 probe_corr=1 (span 0)
+[trace] gate: NtProtectVirtualMemory geom_conf=70 probe_corr=1 (span 0)
 ...
 [trace] payload returned rax=2a                   exit 42
 ```
@@ -45,7 +46,7 @@ $ looder.exe --hook-storm --ret               # AnchorGate
 make            # looder.exe      (~38 KB, 0 DLL imports)
 make demo       # rebuild src/payload.c from tools/make_demo.py
 make trace      # looder_trace.exe, direct-syscall logging
-make test       # host unit tests, no Windows required (115)
+make test       # host unit tests, no Windows required (526)
 ```
 
 The repo ships with the demo payload compiled in: nine instructions that
@@ -60,7 +61,7 @@ and returned through the fabricated stack.
 | Halo's Gate | nearest clean neighbour, ±n | partially (needs a clean neighbour) | yes | no | no |
 | FreshyCalls | export sort index | yes (never reads bytes) | **no** — index drifts | no | no |
 | Crystal Palace | generated PIC stubs | depends on generator | yes | table baked in | no |
-| **AnchorGate** | **RVA geometry + one probe** | **yes** | **yes, counted** | **no** | **yes, by execution** |
+| **AnchorGate** | **RVA geometry + anchor vote** | **yes** | **yes, counted** | **no** | **corroborated by probe** |
 
 AnchorGate is not an anti-hook trick on its own; it is what lets the rest of
 the loader keep working when the table has been tampered with, and it fails
@@ -68,11 +69,12 @@ closed instead of shipping a plausible wrong syscall number.
 
 ```
 gate_build()    enumerate Nt* exports, keep real stubs, sort by RVA,
-                count holes from stride multiples
-gate_fill()     derive every SSN; a majority vote across clean stubs stops
-                a single forged immediate from moving the base
-gate_verify()   call the candidate outwards from the model's answer; the
-                nearest SSN returning the signature status becomes an anchor
+                count holes from stride multiples; majority vote over
+                clean stub immediates establishes the base
+gate_fill()     derive every SSN and assign confidence; single-anchor
+                reconstructions are capped at GATE_CONF_ONE_SIDE
+gate_verify()   probe the candidate SSN; a matching kernel response
+                corroborates the geometric model (not a proof)
 ```
 
 `--gate-report` prints the whole table with per-entry confidence; `--gate-stub`
@@ -82,10 +84,70 @@ machine.
 ```
 $ looder.exe --quiet --hook-storm --gate-report
 storm check: 490/490 stubs still carry 0xE9
-100 ssn=0 own proven NtAccessCheck
+70 ssn=0 own NtAccessCheck
 ...
 490 entries, 0 clean stubs, base 0, 0 below floor
 ```
+
+## Trust model
+
+AnchorGate assigns one of three trust levels to every SSN it uses:
+
+**Reconstructed** (`base_prov=CONSENSUS`, conf ≥ BRACKETED):
+The base was established by a strict majority of clean stub immediates
+(≥ `GATE_MIN_ANCHORS_FOR_STRIDE` agreeing anchors). The SSN is derived from
+geometry and is consistent with multiple independent anchors. This is the
+strongest reconstruction confidence available without live execution.
+
+**Corroborated** (`base_prov=PROBED` or `SINGLE`, conf ≥ ONE_SIDE):
+Either the base came from a single uncorroborated anchor (all other stubs
+hooked), or it was established by a live probe result. Single-anchor
+reconstructions are capped at `GATE_CONF_ONE_SIDE` (85) to prevent them
+from appearing as fully proven. A matching probe response means the kernel
+returned the expected status for that argument shape, which is consistent
+with the geometric prediction but not cryptographically unique.
+
+**Independently validated** (would require external ground truth):
+Comparing AnchorGate's predictions against pristine on-disk ntdll images
+using `tools/validate_corpus.py`. This is the only fully independent
+check and requires images that have not been modified in memory.
+
+The confidence floor (`GATE_CONF_MIN` = 50) is a hard gate: entries below
+it are never used, and the loader exits with `LOADER_EINIT` if any required
+function falls below the floor.
+
+## Limitations
+
+- **Stride assumption.** The model requires stubs to be evenly padded.
+  Every shipped build so far pads to 16 or 32 bytes. A build with truly
+  irregular spacing is detected (`have_stride=0`) and rejected: all entries
+  get `conf=0` and `ssn=GATE_BASE_UNKNOWN`.
+- **Stride ambiguity.** An RVA delta of D is geometrically consistent with
+  stride=D (no gaps) or stride=D/k (k−1 gaps per pair). AnchorGate resolves
+  this ambiguity through the anchor vote: if the stub immediates vote for a
+  consistent base, the correct model wins; if they vote for contradictory
+  bases, the geometry is classified as ambiguous and no SSNs are assigned.
+- **Single-anchor trust.** When only one clean stub exists, the base is
+  accepted as `GATE_BASE_SINGLE` and all confidence values are capped at
+  `GATE_CONF_ONE_SIDE`. The SSNs are usable (above the floor of 50) but
+  less reliable than a consensus-based reconstruction.
+- **Probe non-uniqueness.** The expected kernel status codes chosen for
+  probing are distinctive for the specific argument shapes used, but are
+  not guaranteed unique across all syscall numbers. A matching status is
+  treated as *corroboration*, not independent proof. Probes sharing a
+  status code (e.g., NtClose and NtWriteVirtualMemory both return
+  STATUS_INVALID_HANDLE) cannot be distinguished from each other; they
+  are reliable only when the geometric model already places them at the
+  correct rank.
+- **First SSN not 0.** The all-hooked calibration search is bounded at
+  ±`GATE_PROBE_RANGE` (32) from the geometric estimate. If the first
+  Nt export is at SSN > 32, the search fails closed rather than guessing.
+  All tested Windows 10/11 builds start at SSN 0.
+- **Forwarded exports** resolving through `api-ms-win-*` names are not
+  followed.
+- **No unwind metadata**: `-nostdlib` emits none that covers loader frames.
+- The instruction-length decoder covers NT stubs and epilogues, not x64 in
+  general.
 
 ## What it does with the numbers
 
@@ -184,13 +246,15 @@ src/
 tools/
   encrypt_shellcode.py   RC4 -> linkable .c
   make_demo.py           assemble the 42-returning demo
+  validate_corpus.py     independent oracle: compare predictions vs on-disk ntdll
 tests/
   test_pe.c       PE parsing, decoder, stub parser (69 checks)
-  test_gate.c     geometry, holes, hook survival, poisoning (26)
-  test_cmdline.c  flag parser (20)
+  test_gate.c     geometry, holes, hook survival, poisoning, stride validity,
+                  probe semantics, single-anchor trust, ambiguity (38 tests)
+  test_cmdline.c  flag parser (20 checks)
 ```
 
-`make test` = 115 checks, no Windows needed. CI cross-compiles and asserts the
+`make test` = 526 checks, no Windows needed. CI cross-compiles and asserts the
 binary has no import descriptors.
 
 ## Validation
@@ -199,28 +263,13 @@ Windows 11 Pro 26100 x64, mingw-w64 build, WinRM-driven:
 
 - clean: `--ret` → 42, `--hook-storm --ret` → 42, `--gate-report` shows 489
   clean stubs and base 0
-- all 490 stubs hooked: 0 clean stubs, base calibrated by probe, 8/8 used
-  functions proven at the correct SSN, payload → 42, 0 entries below floor
+- all 490 stubs hooked: 0 clean stubs, base calibrated by probe (prov=PROBED),
+  8/8 used functions corroborated at the correct SSN, payload → 42,
+  0 entries below floor
 - same hook storm with `--gate-stub`: init failure, exit -1
 
-## Known limitations
-
-- **Stride assumption.** The model needs stubs to be evenly padded. Every
-  shipped build so far pads to 16 or 32 bytes and leaves holes of whole
-  multiples; a build that packed stubs irregularly would lower confidence and
-  the probe still has the final say.
-- **The first stub is assumed to be SSN 0** only when *no* stub is readable;
-  the probe calibrates outwards from there and rejects non-matching answers.
-- **Probes execute real syscalls.** Seven signatures are used (invalid handle,
-  invalid class, zero-size allocation). A wrong candidate is still a real
-  syscall with the same argument shape.
-- **SSNs are build-specific** and always resolved at runtime; nothing is
-  hardcoded.
-- **Forwarded exports** resolving through `api-ms-win-*` names are not
-  followed.
-- **No unwind metadata**: `-nostdlib` emits none that covers loader frames.
-- The instruction-length decoder covers NT stubs and epilogues, not x64 in
-  general.
+For multi-build validation against pristine ntdll images, see
+`tools/validate_corpus.py`.
 
 ## License
 
