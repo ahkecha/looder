@@ -12,3 +12,4 @@ looder_debug.exe
 # demo build scratch
 src/payload.c.tmp
 *.bin
+ntdll_26100.dll
