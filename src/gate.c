@@ -9,12 +9,26 @@
 #endif
 
 /*
- * AnchorGate implementation.  See gate.h for the model.
+ * AnchorGate implementation.  See gate.h for the model and confidence codes.
  *
  * The builder is deliberately paranoid about the image: every export array is
  * validated by pe_export_dir(), every name and every stub is bounds-checked
  * before it is read, and a stub is only admitted when it contains the
  * `0f 05 c3` sequence inside the scan window.
+ *
+ * The fundamental formula:
+ *
+ *   SSN(i) = base + i + sum(gap_before[0..i])
+ *
+ * where the sum includes gap_before[i] itself.  At i=0, gap_before[0]=0
+ * always, so SSN(0)=base.
+ *
+ * Base is established by majority vote over all clean anchors' implications:
+ *
+ *   candidate_base(anchor_i) = own_ssn[i] - i - sum(gap_before[0..i])
+ *
+ * This is computed at the final sort order, after RVAs and gaps are known,
+ * so it is independent of which anchor happens to be encountered first.
  */
 
 /* Find `0f 05 c3` within GATE_STUB_SCAN bytes; return offset or -1. */
@@ -44,10 +58,18 @@ static void sort_by_rva(GATE_ENTRY *a, u32 n)
     }
 }
 
+/* ---- stride inference ---------------------------------------------- */
+
 /*
- * Modal RVA delta.  Windows pads every stub to the same stride (16 or 32
- * bytes), so holes show up as integer multiples of the modal value.  A build
- * that changes the padding changes the mode, not the algorithm.
+ * Modal stride: the most common positive RVA delta.
+ *
+ * On ntdll, Nt* stubs are padded to a fixed stride (16 or 32 bytes on
+ * all shipped builds).  Most adjacent pairs have delta == stride (no gap),
+ * and pairs spanning a missing syscall have delta == 2*stride (one gap).
+ * The mode therefore reliably recovers the primitive stride.
+ *
+ * The histogram covers deltas 1..511; deltas outside that range are
+ * ignored (they would be non-standard stubs or huge gaps).
  */
 static u32 modal_stride(const GATE_ENTRY *a, u32 n)
 {
@@ -59,10 +81,130 @@ static u32 modal_stride(const GATE_ENTRY *a, u32 n)
         u32 d = a[i + 1].rva - a[i].rva;
         if (d && d < 512) hist[d]++;
     }
-    for (i = 1; i < 512; i++) {
+    for (i = 1; i < 512; i++)
         if (hist[i] > best_count) { best_count = hist[i]; best = i; }
-    }
     return best;
+}
+
+/*
+ * Compute and validate the primitive stride.
+ *
+ * Uses the modal delta as the stride candidate, then validates that all
+ * observed deltas are within stride/4 of a multiple.  This catches tables
+ * with truly irregular spacing while tolerating a small number of outliers
+ * (at most GATE_STRIDE_MAX_BAD) caused by unusual non-syscall Nt* entries.
+ *
+ * Returns 0 if the geometry is too irregular to model reliably.
+ *
+ * Note: the GCD approach would also work for tables where all deltas are
+ * exact multiples of the stride, but it returns a sub-stride (e.g. 16
+ * instead of 32) when even a few 16-byte-aligned entries are present.
+ * Modal is more robust for real ntdll images.
+ */
+#define GATE_STRIDE_MIN      8
+#define GATE_STRIDE_MAX   4096
+#define GATE_STRIDE_MAX_BAD  4   /* tolerate this many non-conforming deltas */
+
+static u32 compute_stride(const GATE_ENTRY *a, u32 n)
+{
+    u32 i, mode, tol, bad = 0;
+
+    if (n < 2) return 0;
+    mode = modal_stride(a, n);
+    if (!mode || mode < GATE_STRIDE_MIN) return 0;
+
+    /* Validate: each delta must be within stride/4 of a multiple */
+    tol = mode / 4;
+    if (!tol) tol = 1;
+    for (i = 0; i + 1 < n; i++) {
+        u32 d = a[i + 1].rva - a[i].rva;
+        if (d < GATE_STRIDE_MIN || d > GATE_STRIDE_MAX) continue;
+        {
+            u32 rem = d % mode;
+            if (rem > tol && rem < mode - tol) bad++;
+        }
+    }
+    if (bad > GATE_STRIDE_MAX_BAD) {
+        GDBG("compute_stride: %u bad deltas, rejecting stride %u\n", bad, mode);
+        return 0;
+    }
+    return mode;
+}
+
+/* ---- base vote ----------------------------------------------------- */
+
+/*
+ * Establish the base by majority vote over all clean anchors.
+ * For each anchor at rank i with cumulative gap sum cum_i:
+ *   candidate_base = own_ssn[i] - i - cum_i
+ *
+ * The histogram covers bases 0..GATE_BASE_HIST-1; anchors implying a base
+ * outside that range are skipped (a forged imm32 could produce any value).
+ *
+ * A clear majority is required: the winning base must have >= ceil(total/2)
+ * votes.  When anchors disagree, have_base is left 0 so gate_fill assigns
+ * conf=0 to all entries.
+ */
+#define GATE_BASE_HIST 1024
+
+static int gate_vote_base(GATE *g)
+{
+    u16 hist[GATE_BASE_HIST];
+    u32 i, cum = 0, best_count = 0, best_base = 0, j;
+    int total = 0;
+
+    for (j = 0; j < GATE_BASE_HIST; j++) hist[j] = 0;
+
+    for (i = 0; i < g->count; i++) {
+        cum += g->e[i].gap_before;   /* cum = sum(gap_before[0..i]) */
+        if (!g->e[i].own) continue;
+        {
+            u32 predicted = i + cum;  /* i + sum(gap_before[0..i]) */
+            u32 cand;
+            if (g->e[i].own_ssn < predicted) {
+                /* Forged negative — cannot imply a valid base */
+                GDBG("anchor %u: own_ssn %u < predicted %u, skip\n",
+                     i, g->e[i].own_ssn, predicted);
+                continue;
+            }
+            cand = g->e[i].own_ssn - predicted;
+            if (cand >= GATE_BASE_HIST) {
+                GDBG("anchor %u: candidate base %u out of range\n", i, cand);
+                continue;
+            }
+            hist[cand]++;
+            total++;
+        }
+    }
+
+    if (!total) { g->have_base = 0; return 0; }
+
+    for (j = 0; j < GATE_BASE_HIST; j++) {
+        if (hist[j] > best_count) { best_count = hist[j]; best_base = j; }
+    }
+
+    /*
+     * Require a strict majority (> total/2).  With one poisoned anchor
+     * among many honest ones the honest majority wins cleanly.  When the
+     * table is split (e.g., half say base=0, half say base=5) we refuse
+     * rather than guess.
+     */
+    if ((u32)total < 2) {
+        /* Single anchor: accept it unconditionally (no vote to split). */
+        g->base = best_base;
+        g->have_base = 1;
+        return 1;
+    }
+    if (best_count * 2 <= (u32)total) {
+        GDBG("gate_vote_base: no majority (%u / %d), refusing base\n",
+             best_count, total);
+        g->have_base = 0;
+        return 0;
+    }
+
+    g->base = best_base;
+    g->have_base = 1;
+    return 1;
 }
 
 /* ---- build --------------------------------------------------------- */
@@ -77,12 +219,12 @@ int gate_build(ptr mod, GATE *g)
     u32                  n = 0;
 
     if (!g) return 0;
-    g->mod = mod;
-    g->count = 0;
-    g->stride = 0;
-    g->base = 0;
+    g->mod       = mod;
+    g->count     = 0;
+    g->stride    = 0;
+    g->base      = 0;
     g->have_base = 0;
-    g->anchors = 0;
+    g->anchors   = 0;
 
     if (!pe_export_dir(mod, &ed, &image_size, &dir_start, &dir_size)) return 0;
 
@@ -100,7 +242,7 @@ int gate_build(ptr mod, GATE *g)
         int         off, dup;
         u32         k;
 
-        GDBG("i=%u nameRva=%x\n",i,fn_names[i]);
+        GDBG("i=%u nameRva=%x\n", i, fn_names[i]);
         if (fn_names[i] >= image_size) continue;
         name = (const char *)(image + fn_names[i]);
         if (name[0] != 'N' || name[1] != 't') continue;
@@ -120,17 +262,17 @@ int gate_build(ptr mod, GATE *g)
         if (rva + 3 >= image_size) continue;
 
         off = find_syscall_ret(image + rva, image_size - rva);
-        if (off < 0) { GDBG("noscan %s\n",name); continue; }
+        if (off < 0) { GDBG("noscan %s\n", name); continue; }
 
         /* the same stub is often aliased under several names: keep one */
         dup = 0;
         for (k = 0; k < n; k++)
             if (g->e[k].rva == rva) { dup = 1; break; }
-        if (dup) { GDBG("dup at %u rva=%x\n",i,rva); continue; }
+        if (dup) { GDBG("dup at %u rva=%x\n", i, rva); continue; }
 
         {
             GATE_ENTRY *e = &g->e[n];
-            DWORD       ssn = 0;
+            DWORD       ssn    = 0;
             ptr         gadget = 0;
 
             e->rva         = rva;
@@ -143,25 +285,29 @@ int gate_build(ptr mod, GATE *g)
             e->ssn         = 0;
             e->own_ssn     = 0;
 
-            /* A clean stub is a vote, never the authority. */
+            /*
+             * A clean stub contributes an anchor for the majority vote.
+             * own_ssn is the stub's immediate; it is never the final word —
+             * gate_vote_base() determines the consensus base and gate_fill()
+             * re-derives every SSN from that consensus.
+             */
             if (resolve_stub_ex((ptr)(image + rva), &ssn, &gadget)
                 && (u32)((const u8 *)gadget - (image + rva)) == (u32)off) {
-                e->own      = 1;
-                e->ssn      = ssn;
-                e->own_ssn  = ssn;
+                e->own     = 1;
+                e->own_ssn = ssn;
                 g->anchors++;
             }
-            GDBG("add %u rva=%x own=%u\n",i,rva,e->own);
+            GDBG("add %u rva=%x own=%u\n", i, rva, e->own);
             n++;
         }
     }
 
-    GDBG("n=%u names=%u\n",n,ed->NumberOfNames);
+    GDBG("n=%u names=%u\n", n, ed->NumberOfNames);
     if (n < 8) return 0;
     sort_by_rva(g->e, n);
     g->count  = n;
-    g->stride = modal_stride(g->e, n);
-    if (g->stride < 8) g->stride = 16;
+    g->stride = compute_stride(g->e, n);
+    if (!g->stride) g->stride = 16;   /* fallback; gap accounting unreliable */
 
     /* gaps_before from stride multiples */
     {
@@ -169,7 +315,7 @@ int gate_build(ptr mod, GATE *g)
         for (i = 0; i < g->count; i++) {
             if (i == 0) { g->e[i].gap_before = 0; prev = g->e[i].rva; continue; }
             {
-                u32 d = g->e[i].rva - prev;
+                u32 d     = g->e[i].rva - prev;
                 u32 steps = (d + g->stride / 2) / g->stride;
                 if (!steps) steps = 1;
                 g->e[i].gap_before = (u16)(steps - 1);
@@ -178,10 +324,8 @@ int gate_build(ptr mod, GATE *g)
         }
     }
 
-    /* a clean first stub seeds the base; poisoning is corrected in fill() */
-    for (i = 0; i < g->count; i++) {
-        if (g->e[i].own) { g->base = g->e[i].own_ssn; g->have_base = 1; break; }
-    }
+    /* Establish base via majority vote; gate_fill computes all SSNs */
+    gate_vote_base(g);
     gate_fill(g);
     return (int)g->count;
 }
@@ -203,74 +347,78 @@ int gate_find(const GATE *g, DWORD name_hash)
     return -1;
 }
 
+/*
+ * Recompute SSNs and confidence values from the established base.
+ *
+ * SSN formula:  SSN(i) = base + i + cum[i]
+ *   where cum[i] = sum(gap_before[0..i])
+ *
+ * Without a base every entry gets conf=0; a low confidence must never
+ * be silently promoted to a usable SSN by the caller.
+ *
+ * Confidence codes (see gate.h for the named constants):
+ *   GATE_CONF_PROVEN    = 100   own anchor, own_ssn agrees with model
+ *   GATE_CONF_BRACKETED =  95   between two proven anchors, both sides agree
+ *   GATE_CONF_ONE_SIDE  =  85   adjacent to exactly one proven anchor
+ *   GATE_CONF_BASE_ONLY =  70   model only, no nearby anchor
+ *   0                           no base established; SSN = GATE_BASE_UNKNOWN
+ */
 void gate_fill(GATE *g)
 {
     u32 i, cum = 0;
-    int vote[17];
-    int best_vote = 0, best_delta = 0;
 
     if (!g || !g->count) return;
 
-    /*
-     * Majority vote on the seed: if a stub's imm was forged, the honest
-     * stubs outvote it and the base shifts back.  A single poisoned stub
-     * can therefore not move the table.
-     */
-    if (g->have_base) {
-        int v;
-        for (v = 0; v < 17; v++) vote[v] = 0;
-        for (i = 0; i < g->count; i++) {
-            cum += g->e[i].gap_before;
-            if (g->e[i].own) {
-                int d = (int)g->e[i].own_ssn - (int)(g->base + cum + i);
-                if (d >= -8 && d <= 8) vote[d + 8]++;
-            }
-        }
-        for (v = 0; v < 17; v++)
-            if (vote[v] > best_vote) { best_vote = vote[v]; best_delta = v - 8; }
-        if (best_delta < 0) g->base -= (u32)(-best_delta);
-        else if (best_delta > 0) g->base += (u32)best_delta;
-    }
-
-    cum = 0;
     for (i = 0; i < g->count; i++) {
         GATE_ENTRY *e = &g->e[i];
-        u32 value = g->base + cum + e->gap_before + i;
+        u32 value;
         int left = -1, right = -1;
         u32 j;
 
-        cum += e->gap_before;
+        cum += e->gap_before;   /* cum = sum(gap_before[0..i]) after this line */
+        value = g->base + i + cum;
 
         if (!g->have_base) {
-            e->conf = e->own ? 60 : 0;
-            e->ssn  = e->own ? e->own_ssn : GATE_BASE_UNKNOWN;
+            e->conf = 0;
+            e->ssn  = GATE_BASE_UNKNOWN;
             continue;
         }
 
-        for (j = i; j-- > 0; ) if (g->e[j].own) { left = (int)j; break; }
-        for (j = i + 1; j < g->count; j++) if (g->e[j].own) { right = (int)j; break; }
+        /* Find nearest proven anchors on each side */
+        for (j = i; j-- > 0; ) if (g->e[j].own && g->e[j].conf == GATE_CONF_PROVEN) { left  = (int)j; break; }
+        for (j = i + 1; j < g->count; j++) if (g->e[j].own && g->e[j].conf == GATE_CONF_PROVEN) { right = (int)j; break; }
 
-        if (e->own) {
-            /* value is authoritative after the vote; a mismatch is forgery */
+        if (e->own && e->own_ssn == value) {
+            /* Anchor agrees with the consensus model: fully proven */
             e->ssn  = value;
-            e->conf = (e->own_ssn == value) ? 100 : 60;
+            e->conf = GATE_CONF_PROVEN;
+        } else if (e->own) {
+            /*
+             * Anchor disagrees: it was outvoted.  The model's prediction is
+             * still used (the base was established by the honest majority),
+             * but the anchor itself is tainted.  Treat like a non-anchor.
+             */
+            e->ssn = value;
+            goto compute_bracket_conf;
         } else {
             e->ssn = value;
+            compute_bracket_conf:
             if (left >= 0 && right >= 0) {
-                u32 cum_l = 0, cum_r = 0;
-                for (j = (u32)left; j <= i; j++) cum_l += g->e[j].gap_before;
-                for (j = (u32)i; j <= (u32)right; j++) cum_r += g->e[j].gap_before;
-                cum_l -= g->e[left].gap_before;
-                cum_r -= e->gap_before;
-                {
-                    u32 from_left  = g->e[left].ssn  + cum_l + (i - (u32)left);
-                    u32 from_right = g->e[right].ssn - cum_r - ((u32)right - i);
-                    e->conf = (from_left == from_right) ? 95 : 80;
-                }
+                /* Verify bracket consistency:
+                 * expected SSN from left anchor:  SSN(left) + (i-left) + gaps(left+1..i)
+                 * expected SSN from right anchor: SSN(right) - (right-i) - gaps(i+1..right)
+                 */
+                u32 gaps_li = 0, gaps_ir = 0, from_left, from_right;
+                for (j = (u32)left + 1; j <= i;          j++) gaps_li += g->e[j].gap_before;
+                for (j = i + 1;         j <= (u32)right; j++) gaps_ir += g->e[j].gap_before;
+                from_left  = g->e[left].ssn  + (i - (u32)left)  + gaps_li;
+                from_right = g->e[right].ssn - ((u32)right - i) - gaps_ir;
+                e->conf = (from_left == from_right && from_left == value)
+                          ? GATE_CONF_BRACKETED : GATE_CONF_ONE_SIDE;
             } else if (left >= 0 || right >= 0) {
-                e->conf = 85;
+                e->conf = GATE_CONF_ONE_SIDE;
             } else {
-                e->conf = 70;
+                e->conf = GATE_CONF_BASE_ONLY;
             }
         }
     }
@@ -279,14 +427,22 @@ void gate_fill(GATE *g)
 int gate_calibrate(GATE *g, int idx, u32 true_ssn)
 {
     u32 cum = 0;
-    int i;
+    u32 i;
     if (!g || idx < 0 || (u32)idx >= g->count) return 0;
-    for (i = 0; i < idx; i++) cum += g->e[i].gap_before;
-    g->base = true_ssn - cum - (u32)idx;
+    /*
+     * SSN(idx) = base + idx + sum(gap_before[0..idx])
+     *   => base = true_ssn - idx - sum(gap_before[0..idx])
+     *
+     * Note: the sum includes gap_before[idx], not just gap_before[0..idx-1].
+     * The original code omitted gap_before[idx], which produced a wrong base
+     * whenever the target entry had a gap before it.
+     */
+    for (i = 0; i <= (u32)idx; i++) cum += g->e[i].gap_before;
+    if (true_ssn < (u32)idx + cum) return 0;   /* overflow-safe reject */
+    g->base      = true_ssn - (u32)idx - cum;
     g->have_base = 1;
     gate_fill(g);
     return 1;
 }
 
 /* host tests use this to assert the sort/stride model directly */
-

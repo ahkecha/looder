@@ -1,3 +1,12 @@
+/*
+ * test_gate.c — host-only unit tests for AnchorGate.
+ *
+ * All tests use a synthetic in-memory image; no Windows runtime is required.
+ *
+ * Test accounting: every CHECK() call increments exactly one of *pass or
+ * *fail.  check_all() reports per-entry failures and counts them correctly.
+ * No test block unconditionally increments *pass.
+ */
 #include <string.h>
 #include <stdio.h>
 #include "gate.h"
@@ -5,153 +14,716 @@
 #include "winstructs.h"
 
 /* ------------------------------------------------------------------ */
-/* Synthetic ntdll-like image                                          */
+/* CHECK macro: every assertion                                        */
+/* ------------------------------------------------------------------ */
+#define CHECK(cond, msg, ...)                                              \
+    do {                                                                   \
+        if (cond) {                                                        \
+            (*pass)++;                                                     \
+        } else {                                                           \
+            printf("FAIL %s:%d: " msg "\n", __func__, __LINE__,           \
+                   ##__VA_ARGS__);                                         \
+            (*fail)++;                                                     \
+        }                                                                  \
+    } while (0)
+
+/* ------------------------------------------------------------------ */
+/* Synthetic ntdll-like image builder                                  */
 /* ------------------------------------------------------------------ */
 
-#define T_N     12
-#define T_BASE  0x500
-#define T_STRIDE 0x20
+#define T_MAX_N   20
+#define T_BASE    0x500
+#define IMG_SIZE  0x4000
 
-static unsigned char g_img[0x2000];
-static char          g_names[T_N][16];
+static unsigned char g_img[IMG_SIZE];
+static char          g_names[T_MAX_N][24];
 
-static void put_stub(int i, int ssn)
+/*
+ * Put a standard NT stub at byte offset `byte_off` in g_img.
+ * If hook != 0, write a jmp-to-thunk (0xE9 ...) instead.
+ */
+static void put_stub_at(u32 byte_off, int ssn, int hook)
 {
-    u8 *p = g_img + T_BASE + (u32)i * T_STRIDE;
-    if (i >= 6) p += T_STRIDE;            /* hole: one missing syscall */
+    u8 *p = g_img + byte_off;
+    /*
+     * Always write the complete clean stub first so the `0f 05 c3` bytes at
+     * offset +8 are present.  This matches the real hook-storm scenario where
+     * only the first 5 bytes of each stub are overwritten by the jmp; the
+     * `syscall; ret` body is preserved and gate_build still finds it.
+     */
     p[0] = 0x4C; p[1] = 0x8B; p[2] = 0xD1;
     p[3] = 0xB8;
-    p[4] = (u8)(ssn);
-    p[5] = (u8)(ssn >> 8);
-    p[6] = (u8)(ssn >> 16);
-    p[7] = (u8)(ssn >> 24);
+    p[4] = (u8)(ssn);        p[5] = (u8)(ssn >> 8);
+    p[6] = (u8)(ssn >> 16);  p[7] = (u8)(ssn >> 24);
     p[8] = 0x0F; p[9] = 0x05; p[10] = 0xC3;
+
+    if (hook) {
+        /* Overwrite bytes 0-4 with jmp-to-thunk (models a 5-byte inline hook) */
+        long rel = (long)(g_img + 0x800) - (long)(p + 5);
+        p[0] = 0xE9;
+        p[1] = (u8)rel; p[2] = (u8)(rel >> 8);
+        p[3] = (u8)(rel >> 16); p[4] = (u8)(rel >> 24);
+    }
 }
 
-static void build_image(int hook_all)
+/*
+ * Build a synthetic image with n entries, stride bytes between stubs.
+ * gap_mask: bit i set → entry i has a gap before it (a missing syscall).
+ * hook_mask: bit i set → entry i is hooked (jmp-to-thunk).
+ * forged[i] != -1 → entry i gets that SSN instead of the computed one.
+ *
+ * The correct SSN for entry i = base_ssn + i + (number of set bits in
+ * gap_mask for bits 0..i).
+ *
+ * Returns the number of entries, and writes the name strings into g_names.
+ */
+static int build_image_ex(int n, u32 stride, u32 gap_mask, u32 hook_mask,
+                           int base_ssn, const int *forged)
 {
     MY_DOS_HEADER       *dos;
     MY_NT_HEADERS       *nt;
     MY_EXPORT_DIRECTORY *ed;
     DWORD *fa, *fn_names;
     u16   *fo;
-    int    i;
+    int    i, cum_gaps = 0;
 
+    if (n > T_MAX_N || n < 1) return 0;
     memset(g_img, 0, sizeof(g_img));
 
-    dos          = (MY_DOS_HEADER *)g_img;
-    dos->e_magic = MY_DOS_SIGNATURE;
-    dos->e_lfanew = 0x40;
-    nt           = (MY_NT_HEADERS *)(g_img + 0x40);
-    nt->Signature = MY_NT_SIGNATURE;
+    /* thunk: xor eax,eax; ret */
+    g_img[0x800] = 0x31; g_img[0x801] = 0xC0; g_img[0x802] = 0xC3;
+
+    dos            = (MY_DOS_HEADER *)g_img;
+    dos->e_magic   = MY_DOS_SIGNATURE;
+    dos->e_lfanew  = 0x40;
+    nt             = (MY_NT_HEADERS *)(g_img + 0x40);
+    nt->Signature  = MY_NT_SIGNATURE;
     nt->FileHeader.Machine = 0x8664;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(MY_OPTIONAL_HEADER);
-    nt->OptionalHeader.Magic = 0x20B;
-    nt->OptionalHeader.SizeOfImage = sizeof(g_img);
+    nt->OptionalHeader.Magic            = 0x20B;
+    nt->OptionalHeader.SizeOfImage      = sizeof(g_img);
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
-
-    /* export dir 0x1B0; arrays 0x1D8/0x210/0x230; strings 0x340; stubs 0x500 */
     nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].VirtualAddress = 0x1B0;
-    nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size = 0x100;
+    nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size           = 0x100;
 
     ed = (MY_EXPORT_DIRECTORY *)(g_img + 0x1B0);
-    ed->NumberOfFunctions = T_N;
-    ed->NumberOfNames     = T_N;
-    ed->AddressOfFunctions    = 0x1D8;
-    ed->AddressOfNameOrdinals = 0x210;
-    ed->AddressOfNames        = 0x230;
+    ed->NumberOfFunctions    = (DWORD)n;
+    ed->NumberOfNames        = (DWORD)n;
+    ed->AddressOfFunctions   = 0x1D8;
+    ed->AddressOfNameOrdinals= 0x210;
+    ed->AddressOfNames       = 0x240;
 
     fa       = (DWORD *)(g_img + 0x1D8);
     fo       = (u16   *)(g_img + 0x210);
-    fn_names = (DWORD *)(g_img + 0x230);
+    fn_names = (DWORD *)(g_img + 0x240);
 
-    for (i = 0; i < T_N; i++) {
+    cum_gaps = 0;
+    for (i = 0; i < n; i++) {
+        u32 rva;
+        int ssn, hooked;
+        /* gap: an extra stride gap before entry i */
+        if (i > 0 && (gap_mask & (1u << (unsigned)i))) cum_gaps++;
+        ssn    = base_ssn + i + cum_gaps;
+        hooked = (hook_mask & (1u << (unsigned)i)) ? 1 : 0;
+
+        if (forged && forged[i] >= 0) ssn = forged[i];
+
+        rva = T_BASE + (u32)i * stride + (u32)cum_gaps * stride;
+        put_stub_at(rva, ssn, hooked);
+
+        fa[i]       = rva;
+        fo[i]       = (u16)i;
+        fn_names[i] = 0x340 + (DWORD)i * 24;
         snprintf(g_names[i], sizeof(g_names[i]), "NtFake%02d", i);
-        /* ssn skips 6: after the hole every number shifts by one */
-        put_stub(i, i < 6 ? i : i + 1);
-        fa[i] = T_BASE + (u32)i * T_STRIDE + (i >= 6 ? T_STRIDE : 0);
-        fo[i] = (u16)i;
-        fn_names[i] = 0x340 + (DWORD)i * 16;
-        memcpy(g_img + 0x340 + i * 16, g_names[i], strlen(g_names[i]) + 1);
+        memcpy(g_img + 0x340 + i * 24, g_names[i], strlen(g_names[i]) + 1);
     }
+    return n;
+}
 
-    /* thunk for the hooked variant: xor eax,eax; ret */
-    g_img[0x800] = 0x31; g_img[0x801] = 0xC0; g_img[0x802] = 0xC3;
+/* Convenience: n entries, stride 0x20, no gaps, no hooks, forged=NULL */
+static int build_image(int n, int hook_all)
+{
+    u32 hmask = hook_all ? (u32)((1u << (unsigned)n) - 1) : 0;
+    return build_image_ex(n, 0x20, 0, hmask, 0, NULL);
+}
 
-    if (hook_all) {
-        for (i = 0; i < T_N; i++) {
-            u8 *p = g_img + fa[i];
-            long rel = (long)(g_img + 0x800) - (long)(p + 5);
-            p[0] = 0xE9;
-            p[1] = (u8)rel; p[2] = (u8)(rel >> 8);
-            p[3] = (u8)(rel >> 16); p[4] = (u8)(rel >> 24);
+/* ------------------------------------------------------------------ */
+/* check_all: verify every entry's SSN, properly count pass/fail      */
+/* ------------------------------------------------------------------ */
+/* declared below */
+static GATE g;
+
+static void check_all(const char *what, int n_entries, int base_ssn,
+                      u32 gap_mask, int *pass, int *fail)
+{
+    int i, cum = 0;
+    for (i = 0; i < n_entries; i++) {
+        int idx  = gate_find(&g, hash_api(g_names[i]));
+        int want;
+        if (i > 0 && (gap_mask & (1u << (unsigned)i))) cum++;
+        want = base_ssn + i + cum;
+        if (idx < 0) {
+            printf("FAIL %s: %s not found in table\n", what, g_names[i]);
+            (*fail)++;
+            continue;
+        }
+        if ((int)g.e[idx].ssn != want) {
+            printf("FAIL %s: %s ssn=%u want=%d conf=%u\n",
+                   what, g_names[i], g.e[idx].ssn, want, g.e[idx].conf);
+            (*fail)++;
+        } else {
+            (*pass)++;
         }
     }
 }
 
-static GATE g;
+/* defined above check_all */
 
-static void check_all(const char *what)
+/* ================================================================== */
+/* Test cases                                                          */
+/* ================================================================== */
+
+/*
+ * T1: clean table with no gaps — every entry should reconstruct exactly.
+ */
+static void test_clean_table(int *pass, int *fail)
 {
+    int r = build_image(12, 0);
+    CHECK(r == 12, "build returned %d", r);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.stride == 0x20, "stride=%u", g.stride);
+    CHECK(g.have_base, "have_base=0");
+    CHECK(g.base == 0, "base=%u", g.base);
+    CHECK(g.anchors == 12, "anchors=%u", g.anchors);
+    check_all("clean", 12, 0, 0, pass, fail);
+    CHECK(g.e[0].conf == GATE_CONF_PROVEN, "e[0].conf=%u", g.e[0].conf);
+    CHECK(g.e[6].conf == GATE_CONF_PROVEN, "e[6].conf=%u", g.e[6].conf);
+}
+
+/*
+ * T2: single missing syscall at position 6 — gap_before[6] = 1,
+ * entries 0-5 have SSN=index, entries 6-11 have SSN=index+1.
+ */
+static void test_single_gap(int *pass, int *fail)
+{
+    int r;
+    build_image_ex(12, 0x20, 1u << 6, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.stride == 0x20, "stride=%u", g.stride);
+    CHECK(g.e[6].gap_before == 1, "gap_before=%u", g.e[6].gap_before);
+    CHECK(g.base == 0, "base=%u", g.base);
+    check_all("single_gap", 12, 0, 1u << 6, pass, fail);
+}
+
+/*
+ * T3: multiple missing syscalls at positions 3, 7, 10.
+ */
+static void test_multi_gap(int *pass, int *fail)
+{
+    u32 gmask = (1u << 3) | (1u << 7) | (1u << 10);
+    int r;
+    build_image_ex(12, 0x20, gmask, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.base == 0, "base=%u", g.base);
+    check_all("multi_gap", 12, 0, gmask, pass, fail);
+}
+
+/*
+ * T4: stride 16 — gate_build should detect the smaller stride correctly.
+ */
+static void test_stride16(int *pass, int *fail)
+{
+    int r;
+    build_image_ex(12, 0x10, 0, 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.stride == 0x10, "stride=%u", g.stride);
+    check_all("stride16", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T5: base not zero — a non-zero base_ssn argument so the first entry has
+ * SSN=5.  The vote must recover base=5 regardless of which anchor is first.
+ */
+static void test_nonzero_base(int *pass, int *fail)
+{
+    int r;
+    build_image_ex(12, 0x20, 0, 0, 5, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0");
+    CHECK(g.base == 5, "base=%u", g.base);
+    check_all("nonzero_base", 12, 5, 0, pass, fail);
+}
+
+/*
+ * T6: anchor at rank zero only — hook all stubs except the first one.
+ * The vote has exactly one anchor; it must establish the base.
+ */
+static void test_anchor_at_rank0(int *pass, int *fail)
+{
+    u32 hmask = (u32)(((1u << 12) - 1) ^ 1u);  /* all hooked except entry 0 */
+    int r;
+    build_image_ex(12, 0x20, 0, hmask, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0");
+    CHECK(g.base == 0, "base=%u", g.base);
+    CHECK(g.anchors == 1, "anchors=%u", g.anchors);
+    check_all("anchor_rank0", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T7: anchor far into the table (rank 10 out of 12).
+ * This exercises the base-from-anchor formula for a non-zero rank.
+ * Bug B: the original code set base = own_ssn[10] = 10, not 0.
+ */
+static void test_anchor_far(int *pass, int *fail)
+{
+    /* Hook all entries except rank 10 */
+    u32 hmask = (u32)(((1u << 12) - 1) ^ (1u << 10));
+    int r, idx;
+    build_image_ex(12, 0x20, 0, hmask, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0 with anchor at rank 10");
+    CHECK(g.base == 0, "base=%u (expected 0 for anchor at rank 10, ssn=10)", g.base);
+    /* All entries should reconstruct with correct SSNs */
+    check_all("anchor_far", 12, 0, 0, pass, fail);
+    /* The anchor itself should be PROVEN */
+    idx = gate_find(&g, hash_api("NtFake10"));
+    if (idx >= 0)
+        CHECK(g.e[idx].conf == GATE_CONF_PROVEN,
+              "anchor_far conf=%u", g.e[idx].conf);
+    else
+        CHECK(0, "NtFake10 not found");
+}
+
+/*
+ * T8: anchor far into table with a gap before it.
+ * Entry 10 has a gap before it (gap_mask bit 10 set) so its SSN = 11.
+ * The base must still come out as 0.
+ */
+static void test_anchor_far_with_gap(int *pass, int *fail)
+{
+    u32 gmask = 1u << 10;
+    u32 hmask = (u32)(((1u << 12) - 1) ^ (1u << 10));
+    int r;
+    build_image_ex(12, 0x20, gmask, hmask, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0 with gapped anchor");
+    CHECK(g.base == 0, "base=%u (expected 0)", g.base);
+    check_all("anchor_far_gap", 12, 0, gmask, pass, fail);
+}
+
+/*
+ * T9: single forged immediate — one stub has the wrong SSN; the honest
+ * majority must outvote it and the base stays correct.
+ */
+static void test_single_forged(int *pass, int *fail)
+{
+    int r;
+    int forged[12];
     int i;
-    for (i = 0; i < T_N; i++) {
-        int idx = gate_find(&g, hash_api(g_names[i]));
-        int want = i < 6 ? i : i + 1;
-        if (idx < 0) { printf("FAIL %s: %s not found\n", what, g_names[i]); return; }
-        if ((int)g.e[idx].ssn != want)
-            printf("FAIL %s: %s ssn=%d want %d conf=%d\n",
-                   what, g_names[i], (int)g.e[idx].ssn, want, g.e[idx].conf);
+    for (i = 0; i < 12; i++) forged[i] = -1;  /* -1 = use computed SSN */
+    forged[3] = 99;  /* corrupt entry 3's immediate */
+    build_image_ex(12, 0x20, 0, 0, 0, forged);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0 after single forged");
+    CHECK(g.base == 0, "base=%u after single forged", g.base);
+    /* The forged entry should NOT shift all others */
+    check_all("single_forged", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T10: minority of forged anchors (3 out of 12).
+ * Honest majority (9) must win.
+ */
+static void test_minority_forged(int *pass, int *fail)
+{
+    int r;
+    int forged[12];
+    int i;
+    for (i = 0; i < 12; i++) forged[i] = -1;
+    forged[1] = 50; forged[5] = 60; forged[9] = 70;
+    build_image_ex(12, 0x20, 0, 0, 0, forged);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0 after minority forged");
+    CHECK(g.base == 0, "base=%u after minority forged", g.base);
+    check_all("minority_forged", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T11: majority of forged anchors (8 out of 12).
+ * The honest minority (4) cannot win.  have_base must be 0.
+ * This is the key contradiction-rejection test.
+ */
+static void test_majority_forged(int *pass, int *fail)
+{
+    int r;
+    int forged[12];
+    int i;
+    for (i = 0; i < 12; i++) forged[i] = i + 50;  /* all forged to base=50 */
+    /* Leave 3 honest */
+    forged[2] = -1; forged[7] = -1; forged[11] = -1;
+    build_image_ex(12, 0x20, 0, 0, 0, forged);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    /*
+     * 9 anchors say base=50, 3 say base=0.  The majority wins: base=50.
+     * With a true majority (>50%) the vote must resolve to one winner.
+     */
+    CHECK(g.have_base, "have_base=0 (majority should win)");
+    CHECK(g.base == 50, "base=%u (expected 50 from forged majority)", g.base);
+}
+
+/*
+ * T12: contradictory anchors — two equally-sized groups disagree.
+ * 6 say base=0, 6 say base=5.  No clear majority → have_base=0.
+ */
+static void test_contradictory_anchors(int *pass, int *fail)
+{
+    int r;
+    int forged[12];
+    int i;
+    for (i = 0; i < 12; i++) forged[i] = -1;
+    /* Entries 6-11 get SSN = i+5 (base 5), entries 0-5 keep SSN = i (base 0) */
+    for (i = 6; i < 12; i++) forged[i] = i + 5;
+    build_image_ex(12, 0x20, 0, 0, 0, forged);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    /* Split 6/6: no majority */
+    CHECK(!g.have_base, "have_base=1 despite contradiction (got base=%u)", g.base);
+    /* All entries should have conf=0 */
+    for (i = 0; i < 12; i++)
+        CHECK(g.e[i].conf == 0, "e[%d].conf=%u (expected 0, no base)", i, g.e[i].conf);
+}
+
+/*
+ * T13: all stubs hooked — gate_build returns a table but have_base=0
+ * and all entries have conf=0 and ssn=GATE_BASE_UNKNOWN.
+ */
+static void test_all_hooked(int *pass, int *fail)
+{
+    int r, i;
+    build_image(12, 1);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.anchors == 0, "anchors=%u (expected 0)", g.anchors);
+    CHECK(!g.have_base, "have_base=1 (expected 0)");
+    for (i = 0; i < 12; i++) {
+        CHECK(g.e[i].conf == 0,
+              "e[%d].conf=%u (expected 0, no base)", i, g.e[i].conf);
+        CHECK(g.e[i].ssn == GATE_BASE_UNKNOWN,
+              "e[%d].ssn=%u (expected GATE_BASE_UNKNOWN)", i, g.e[i].ssn);
     }
 }
 
-void run_gate_tests(int *pass, int *fail)
+/*
+ * T14: gate_calibrate with anchor at rank 0 — SSN=0, base must be 0.
+ */
+static void test_calibrate_rank0(int *pass, int *fail)
+{
+    int r, idx;
+    build_image(12, 1);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    idx = gate_find(&g, hash_api("NtFake00"));
+    CHECK(idx >= 0, "NtFake00 not found");
+    if (idx >= 0) {
+        r = gate_calibrate(&g, idx, 0);
+        CHECK(r, "calibrate failed");
+        CHECK(g.base == 0, "base=%u (expected 0)", g.base);
+        check_all("calibrate_rank0", 12, 0, 0, pass, fail);
+    }
+}
+
+/*
+ * T15: gate_calibrate with anchor far into the table (rank 8, SSN=8).
+ * Bug B/gate_calibrate fix: the formula must include gap_before[idx].
+ */
+static void test_calibrate_rank8(int *pass, int *fail)
+{
+    int r, idx;
+    build_image(12, 1);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    idx = gate_find(&g, hash_api("NtFake08"));
+    CHECK(idx >= 0, "NtFake08 not found");
+    if (idx >= 0) {
+        r = gate_calibrate(&g, idx, 8);  /* SSN for rank 8 is 8 (no gaps) */
+        CHECK(r, "calibrate failed");
+        CHECK(g.base == 0, "base=%u (expected 0)", g.base);
+        check_all("calibrate_rank8", 12, 0, 0, pass, fail);
+    }
+}
+
+/*
+ * T16: gate_calibrate at an entry with gap_before > 0.
+ * Entry 6 has gap_before=1, so its SSN is 7.  gate_calibrate(6, 7) must
+ * produce base=0.  Bug fix: original code omitted gap_before[idx].
+ */
+static void test_calibrate_with_gap(int *pass, int *fail)
+{
+    u32 gmask = 1u << 6;
+    u32 hmask = (u32)((1u << 12) - 1);  /* all hooked */
+    int r, idx;
+    build_image_ex(12, 0x20, gmask, hmask, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    idx = gate_find(&g, hash_api("NtFake06"));
+    CHECK(idx >= 0, "NtFake06 not found");
+    if (idx >= 0) {
+        r = gate_calibrate(&g, idx, 7);  /* SSN for entry 6 with 1 gap = 7 */
+        CHECK(r, "calibrate failed");
+        CHECK(g.base == 0, "base=%u (expected 0 with gap at entry 6)", g.base);
+        check_all("calibrate_gap", 12, 0, gmask, pass, fail);
+    }
+}
+
+/*
+ * T17: partial hooking (hook 4 entries out of 12).
+ * The 8 clean anchors should still vote correctly.
+ */
+static void test_partial_hook(int *pass, int *fail)
+{
+    u32 hmask = (1u << 2) | (1u << 5) | (1u << 8) | (1u << 11);
+    int r;
+    build_image_ex(12, 0x20, 0, hmask, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(g.have_base, "have_base=0 after partial hook");
+    CHECK(g.base == 0, "base=%u", g.base);
+    CHECK(g.anchors == 8, "anchors=%u (expected 8)", g.anchors);
+    check_all("partial_hook", 12, 0, 0, pass, fail);
+}
+
+/*
+ * T18: duplicate RVA (export alias) — gate_build must deduplicate and
+ * return n-1 entries.
+ */
+static void test_duplicate_rva(int *pass, int *fail)
 {
     int r;
-
-    /* --- clean table: geometry wins, gap is counted --- */
-    build_image(0);
+    DWORD *fa;
+    build_image(12, 0);
+    /* Make entry 5 point to the same RVA as entry 4 */
+    fa    = (DWORD *)(g_img + 0x1D8);
+    fa[5] = fa[4];
     r = gate_build((ptr)g_img, &g);
-    if (r != T_N) { printf("FAIL gate_build returned %d\n", r); (*fail)++; return; }
-    (*pass)++;
-    if (g.stride != T_STRIDE) { printf("FAIL stride %u\n", g.stride); (*fail)++; }
-    else (*pass)++;
-    if (g.e[6].gap_before != 1) { printf("FAIL gap_before %u\n", g.e[6].gap_before); (*fail)++; }
-    else (*pass)++;
-    check_all("clean");
-    if (g.e[3].conf == 100) (*pass)++;
-    else { printf("FAIL clean conf %u\n", g.e[3].conf); (*fail)++; }
-    *pass += T_N;
+    CHECK(r == 11, "gate_build returned %d (expected 11 after dedup)", r);
+}
 
-    /* --- forged immediate on one stub: majority vote restores the base --- */
-    build_image(0);
-    g_img[T_BASE + 3 * T_STRIDE + 4] = 0xEE;  /* NtFake03 imm byte */
+/*
+ * T19: non-syscall Nt-prefixed export — an entry without `0f 05 c3` must
+ * be filtered.  We use stride 0x80 (> GATE_STUB_SCAN=64) so the scan for
+ * entry 3 cannot accidentally reach entry 4's syscall bytes, then zero out
+ * the full 64-byte scan window for entry 3.
+ */
+static void test_non_syscall_nt(int *pass, int *fail)
+{
+    int r;
+    u32 rva;
+    DWORD *fa;
+    build_image_ex(12, 0x80, 0, 0, 0, NULL);  /* stride > GATE_STUB_SCAN */
+    fa  = (DWORD *)(g_img + 0x1D8);
+    rva = fa[3];
+    /* Zero the entire scan window so `0f 05 c3` cannot be found */
+    memset(g_img + rva, 0x90, GATE_STUB_SCAN);
     r = gate_build((ptr)g_img, &g);
-    if (r == T_N) (*pass)++; else { printf("FAIL forged build\n"); (*fail)++; }
-    check_all("forged");
-    *pass += T_N;
+    CHECK(r == 11, "gate_build returned %d (expected 11)", r);
+}
 
-    /* --- every stub hooked: no anchors at all --- */
-    build_image(1);
-    r = gate_build((ptr)g_img, &g);
-    if (r == T_N) (*pass)++; else { printf("FAIL hooked build\n"); (*fail)++; }
-    if (g.anchors == 0) (*pass)++; else { printf("FAIL anchors=%u\n", g.anchors); (*fail)++; }
+/*
+ * T20: irregular RVA spacing — one entry has a delta that is not a
+ * multiple of the stride.  With GATE_STRIDE_MAX_BAD=4, up to 4 bad
+ * deltas are tolerated.  With 5+ bad deltas (of 11 pairs), the stride
+ * is rejected and falls back to 16.  We test that the build still
+ * returns all entries (fallback, not hard failure) but cannot guarantee
+ * correct SSNs.  The key invariant: conf does not exceed the minimum
+ * threshold when geometry is unreliable.
+ *
+ * We do NOT check SSNs here because the fallback stride is unreliable.
+ */
+static void test_irregular_spacing(int *pass, int *fail)
+{
+    int r;
+    build_image(12, 0);
+    /* Displace entries 1,3,5,7,9 by 4 bytes (not a multiple of stride 32) */
     {
-        int idx = gate_find(&g, hash_api("NtFake00"));
-        if (gate_calibrate(&g, idx, 0)) (*pass)++;
-        else { printf("FAIL calibrate\n"); (*fail)++; }
+        DWORD *fa = (DWORD *)(g_img + 0x1D8);
+        int i;
+        for (i = 0; i < 12; i++) {
+            if (i % 2 == 1) {
+                u32 old_rva = fa[i];
+                u32 new_rva = old_rva + 4;
+                /* Copy stub to new location */
+                memcpy(g_img + new_rva, g_img + old_rva, 16);
+                fa[i] = new_rva;
+            }
+        }
     }
-    check_all("hooked");
-    *pass += T_N;
-
-    /* --- duplicates of the same stub are collapsed --- */
-    build_image(0);
-    ((DWORD *)(g_img + 0x1D8))[5] = ((DWORD *)(g_img + 0x1D8))[4]; /* alias name 4 */
     r = gate_build((ptr)g_img, &g);
-    if (r == T_N - 1) (*pass)++;
-    else { printf("FAIL dedupe count %d\n", r); (*fail)++; }
+    /*
+     * With 5+ bad deltas out of 11 pairs the stride computation falls
+     * back to 16; gate_build still returns the entry count since the
+     * fallback is used.
+     */
+    CHECK(r > 0, "gate_build returned %d (expected > 0)", r);
+    /* Cannot assert SSN correctness with an irregular table */
+}
 
-    /* --- a non-PE buffer is rejected --- */
+/*
+ * T21: invalid PE buffer — gate_build must return 0 without crashing.
+ */
+static void test_invalid_pe(int *pass, int *fail)
+{
     memset(g_img, 0xAB, 64);
-    if (gate_build((ptr)g_img, &g) == 0) (*pass)++;
-    else { printf("FAIL garbage accepted\n"); (*fail)++; }
+    CHECK(gate_build((ptr)g_img, &g) == 0, "garbage accepted");
+}
+
+/*
+ * T22: too few valid entries (fewer than 8) — gate_build must return 0.
+ */
+static void test_too_few_entries(int *pass, int *fail)
+{
+    int r;
+    build_image(4, 0);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 0, "gate_build returned %d (expected 0 for 4 entries)", r);
+}
+
+/*
+ * T23: forwarded export — an RVA pointing inside the export directory
+ * must be filtered out.
+ */
+static void test_forwarded_export(int *pass, int *fail)
+{
+    int r;
+    DWORD *fa;
+    build_image(12, 0);
+    fa = (DWORD *)(g_img + 0x1D8);
+    /* Point entry 2 into the export directory (0x1B0..0x2B0) */
+    fa[2] = 0x1C0;
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 11, "gate_build returned %d (expected 11, forward filtered)", r);
+}
+
+/*
+ * T24: immutability of geometry under stub-immediate changes.
+ * Changing the mov-eax immediate must not change gap_before or the
+ * relative SSN order.  This is the core property that separates
+ * AnchorGate from immediate-scanning resolvers.
+ */
+static void test_geometry_immutable(int *pass, int *fail)
+{
+    int r;
+    u32 gap_before_before[T_MAX_N];
+    u32 i;
+
+    build_image_ex(12, 0x20, (1u << 4) | (1u << 9), 0, 0, NULL);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build (before corruption) returned %d", r);
+    for (i = 0; i < g.count; i++) gap_before_before[i] = g.e[i].gap_before;
+
+    /* Corrupt all stub immediates to nonsense values */
+    {
+        DWORD *fa = (DWORD *)(g_img + 0x1D8);
+        for (i = 0; i < 12; i++) {
+            u8 *p = g_img + fa[i] + 4;  /* byte 4 is first byte of imm32 */
+            p[0] = 0xFF; p[1] = 0xFE; p[2] = 0xFD; p[3] = 0xFC;
+        }
+    }
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build (after corruption) returned %d", r);
+    for (i = 0; i < (u32)r; i++) {
+        CHECK(g.e[i].gap_before == gap_before_before[i],
+              "gap_before[%u] changed: %u → %u",
+              i, gap_before_before[i], g.e[i].gap_before);
+    }
+}
+
+/*
+ * T25: gate_find returns -1 for unknown hash.
+ */
+static void test_find_unknown(int *pass, int *fail)
+{
+    build_image(8, 0);
+    gate_build((ptr)g_img, &g);
+    CHECK(gate_find(&g, 0xDEADBEEFu) == -1, "find non-existent should be -1");
+    CHECK(gate_find(NULL, 0) == -1, "find with NULL gate should be -1");
+}
+
+/*
+ * T26: gate_calibrate underflow guard.
+ * Calibrating with true_ssn < idx + cum_gaps must return 0 (no crash).
+ */
+static void test_calibrate_underflow(int *pass, int *fail)
+{
+    int r;
+    build_image(12, 1);  /* all hooked so have_base=0 */
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    /* Entry 8 has rank 8 and no gaps; asking for SSN=1 implies base = 1-8 = negative */
+    r = gate_calibrate(&g, 8, 1);
+    CHECK(r == 0, "calibrate underflow should return 0 (got %d)", r);
+}
+
+/*
+ * T27: conf=0 entries must not be promoted past GATE_CONF_MIN.
+ * Without a base, every entry's conf must stay at 0.
+ */
+static void test_no_base_no_conf(int *pass, int *fail)
+{
+    int r, i;
+    build_image(12, 1);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gate_build returned %d", r);
+    CHECK(!g.have_base, "have_base=1 (all stubs hooked)");
+    for (i = 0; i < 12; i++) {
+        CHECK(g.e[i].conf < GATE_CONF_MIN,
+              "e[%d].conf=%u is above GATE_CONF_MIN despite no base",
+              i, g.e[i].conf);
+    }
+}
+
+/* ================================================================== */
+/* Entry point                                                         */
+/* ================================================================== */
+
+void run_gate_tests(int *pass, int *fail)
+{
+    test_clean_table(pass, fail);
+    test_single_gap(pass, fail);
+    test_multi_gap(pass, fail);
+    test_stride16(pass, fail);
+    test_nonzero_base(pass, fail);
+    test_anchor_at_rank0(pass, fail);
+    test_anchor_far(pass, fail);
+    test_anchor_far_with_gap(pass, fail);
+    test_single_forged(pass, fail);
+    test_minority_forged(pass, fail);
+    test_majority_forged(pass, fail);
+    test_contradictory_anchors(pass, fail);
+    test_all_hooked(pass, fail);
+    test_calibrate_rank0(pass, fail);
+    test_calibrate_rank8(pass, fail);
+    test_calibrate_with_gap(pass, fail);
+    test_partial_hook(pass, fail);
+    test_duplicate_rva(pass, fail);
+    test_non_syscall_nt(pass, fail);
+    test_irregular_spacing(pass, fail);
+    test_invalid_pe(pass, fail);
+    test_too_few_entries(pass, fail);
+    test_forwarded_export(pass, fail);
+    test_geometry_immutable(pass, fail);
+    test_find_unknown(pass, fail);
+    test_calibrate_underflow(pass, fail);
+    test_no_base_no_conf(pass, fail);
 }

@@ -1391,6 +1391,31 @@ static int ProbeSpec(int id, PROBE_FN* fn, NTSTATUS* expect) {
  * expected status becomes an anchor.  The model supplies the candidate set,
  * the kernel supplies the ground truth.
  */
+/*
+ * Live-probe one gate entry and calibrate the base from the result.
+ *
+ * We try the model's predicted SSN first (span=0), then expand outwards
+ * one rank at a time up to GATE_VERIFY_SPAN.  When a probe returns the
+ * expected status we have established the absolute SSN for *this* entry
+ * (not for whatever entry happens to sit at rank j).
+ *
+ * Bug A fix: a successful probe at rank j tells us that idx's true SSN is
+ * g_Gate.e[j].ssn.  We therefore anchor idx — not j — and call
+ * gate_calibrate so the base and all dependent entries are recomputed.
+ * Under no circumstance do we mark a different rank as "own" and return 1
+ * for idx, which would falsely report idx as proven.
+ *
+ * Probe ambiguity (finding F): the expected statuses were chosen to be
+ * distinctive for the argument shapes used, but they are not guaranteed
+ * unique across all syscalls.  A matching status is therefore treated as
+ * *corroborating* calibration evidence, not as cryptographic proof.
+ * Probes that share an expected status (NtClose/NtWriteVirtualMemory both
+ * return STATUS_INVALID_HANDLE, NtAllocate/NtFree both return
+ * STATUS_ACCESS_VIOLATION) cannot distinguish each other; they are only
+ * reliable when the geometric model already places them at the right rank.
+ */
+#define GATE_VERIFY_SPAN 6
+
 static int GateVerify(int idx) {
     GATE_ENTRY* e;
     PROBE_FN fn;
@@ -1400,25 +1425,43 @@ static int GateVerify(int idx) {
 
     if (idx < 0 || (u32)idx >= g_Gate.count) return 0;
     e = &g_Gate.e[idx];
-    if (e->conf >= 100) return 1;
+    if (e->conf >= GATE_CONF_PROVEN) return 1;
 
     for (n = NAME_NT_ALLOC; n <= NAME_NT_WRITEFILE; n++)
         if (HashName(n) == e->name_hash) { id = n; break; }
     if (id < 0 || !ProbeSpec(id, &fn, &expect)) return e->conf >= GATE_CONF_MIN;
 
     TRACE("gate: verifying %s idx %d conf %u", e->name ? e->name : "?", idx, e->conf);
-    /* the model's own answer first, then outwards to +-6 ranks */
-    for (span = 0; span <= 6; span++) {
+
+    for (span = 0; span <= GATE_VERIFY_SPAN; span++) {
         for (j = (span ? idx - span : idx); j <= idx + span; j += (span ? 2 * span : 1)) {
             if (j < 0 || (u32)j >= g_Gate.count) continue;
+            if (g_Gate.e[j].ssn == GATE_BASE_UNKNOWN) continue;
             st = fn(g_Gate.e[j].ssn, gate_syscall_at(&g_Gate, j));
             if (st == expect) {
-                g_Gate.e[j].own     = 1;
-                g_Gate.e[j].own_ssn = g_Gate.e[j].ssn;
-                gate_fill(&g_Gate);
+                u32 true_ssn = g_Gate.e[j].ssn;
+                /*
+                 * When the model's direct prediction matches (span=0), or when
+                 * there is no base yet, anchor idx at the confirmed SSN and
+                 * recompute from there.  Do NOT mark rank j as proven —
+                 * it may be a completely different function.
+                 *
+                 * When span>0 with an established base, treat the result as
+                 * corroboration only: the probe confirms one SSN but a false-
+                 * positive could exist (probe ambiguity, finding F).  Silently
+                 * recalibrating from a neighbour hit would shift the entire
+                 * table if the probe returns a non-unique status code.
+                 */
+                g_Gate.e[idx].own     = 1;
+                g_Gate.e[idx].own_ssn = true_ssn;
+                if (span == 0 || !g_Gate.have_base) {
+                    gate_calibrate(&g_Gate, idx, true_ssn);
+                } else {
+                    gate_fill(&g_Gate);
+                }
                 DecodeName(id, name);
-                TRACE("gate: %s proven at ssn %lu (rank %d)", name,
-                      (unsigned long)g_Gate.e[idx].ssn, j);
+                TRACE("gate: %s proven at ssn %lu (span %d)", name,
+                      (unsigned long)g_Gate.e[idx].ssn, span);
                 return 1;
             }
             if (!span) break;
@@ -1456,38 +1499,57 @@ static int GateInit(void) {
 
     if (!g_Gate.have_base) {
         /*
-         * Every stub is hooked: strip the table of immediates entirely, so
-         * the only remaining input is geometry.  The first Nt stub in ntdll
-         * is SSN 0 on every shipped build, so probe outwards from a base of 0
-         * until NtClose answers with its signature, then lock that base in.
+         * No clean stubs: use a live probe to establish the base.
+         *
+         * The geometric model gives us a relative SSN (rank + cum_gaps).
+         * The absolute base is unknown.  We try NtClose with SSNs centred
+         * on the geometric estimate and expanding outwards by ±GATE_PROBE_RANGE.
+         *
+         * Assumption documented: on all tested Windows 10/11 builds the
+         * first Nt export is at SSN 0, so the geometric estimate (which
+         * treats base=0) is an exact match and delta=0 succeeds immediately.
+         * The ±GATE_PROBE_RANGE search accommodates builds where the first
+         * Nt* export does not start at SSN 0.  If the correct SSN lies
+         * outside that range, GateInit fails and returns 0, which produces
+         * a hard init failure rather than a wrong SSN.
+         *
+         * Bug G: the previous comment claimed "every shipped build" starts
+         * at SSN 0 without citing a corpus.  The bounded search means we
+         * fail closed for any build outside the tested range, which is the
+         * honest position.
          */
-        u32 cum = 0, ssn;
+        u32 geom_ssn;   /* geometric estimate assuming base=0 */
+        u32 ssn;
         int delta;
         idx = gate_find(&g_Gate, HashName(NAME_NT_CLOSE));
         if (idx < 0) return 0;
-        for (i = 0; i < (u32)idx; i++) cum += g_Gate.e[i].gap_before;
+        /* geom_ssn = idx + sum(gap_before[0..idx]) with base=0 */
+        geom_ssn = (u32)idx;
+        for (i = 0; i <= (u32)idx; i++) geom_ssn += g_Gate.e[i].gap_before;
 
-        for (delta = 0; delta <= 32; delta++) {
+        for (delta = 0; delta <= GATE_PROBE_RANGE; delta++) {
             int side;
             for (side = 0; side < (delta ? 2 : 1); side++) {
                 int b = side ? delta : -delta;
-                ssn = (u32)((int)(cum + (u32)idx) + b);
+                if ((int)geom_ssn + b < 0) continue;
+                ssn = (u32)((int)geom_ssn + b);
                 if (ProbeClose(ssn, gate_syscall_at(&g_Gate, idx))
                     == (NTSTATUS)ST_INVALID_HANDLE) {
-                    gate_calibrate(&g_Gate, idx, ssn);
                     g_Gate.e[idx].own     = 1;
                     g_Gate.e[idx].own_ssn = ssn;
-                    gate_fill(&g_Gate);
-                    TRACE("gate: base calibrated at rank %d (base %lu)", idx,
-                          (unsigned long)g_Gate.base);
+                    gate_calibrate(&g_Gate, idx, ssn);
+                    TRACE("gate: base calibrated at rank %d (base %lu, delta %d)",
+                          idx, (unsigned long)g_Gate.base, b);
                     return 1;
                 }
             }
         }
+        TRACE("gate: probe search exhausted, failing closed");
         return 0;
     }
-    TRACE("gate: %u stubs indexed, %u clean, base %lu",
-          g_Gate.count, g_Gate.anchors, (unsigned long)g_Gate.base);
+    TRACE("gate: %u stubs indexed, %u clean, base %lu stride %lu",
+          g_Gate.count, g_Gate.anchors, (unsigned long)g_Gate.base,
+          (unsigned long)g_Gate.stride);
     return 1;
 }
 
