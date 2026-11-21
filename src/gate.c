@@ -141,7 +141,7 @@ static u32 compute_stride(const GATE_ENTRY *a, u32 n)
  * The histogram covers bases 0..GATE_BASE_HIST-1; anchors implying a base
  * outside that range are skipped (a forged imm32 could produce any value).
  *
- * When total < GATE_MIN_ANCHORS_FOR_STRIDE, the base is accepted but marked
+ * When total < GATE_MIN_ANCHORS_FOR_CONSENSUS, the base is accepted but marked
  * GATE_BASE_SINGLE (a single uncorroborated anchor).
  *
  * A clear majority is required for GATE_BASE_CONSENSUS: the winning base
@@ -186,9 +186,18 @@ static int gate_vote_base(GATE *g)
         if (hist[j] > best_count) { best_count = hist[j]; best_base = j; }
     }
 
-    if ((u32)total < GATE_MIN_ANCHORS_FOR_STRIDE) {
-        /* Too few anchors for a reliable majority: accept the best candidate
-         * but mark as SINGLE (uncorroborated). */
+    if ((u32)total < GATE_MIN_ANCHORS_FOR_CONSENSUS) {
+        /*
+         * Fewer than GATE_MIN_ANCHORS_FOR_CONSENSUS anchors.  Accept only when
+         * every anchor agrees (best_count == total).  Two or more anchors
+         * that disagree are contradictory evidence — not a single-anchor
+         * situation — so we refuse rather than pick the lower-valued winner.
+         */
+        if ((u32)best_count < (u32)total) {
+            GDBG("gate_vote_base: %d anchors disagree, refusing base\n", total);
+            g->base_prov = GATE_BASE_NONE;
+            return 0;
+        }
         GDBG("gate_vote_base: %d anchor(s), accepting base %u as SINGLE\n",
              total, best_base);
         g->base     = best_base;

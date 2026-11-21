@@ -1544,12 +1544,14 @@ static int GateInit(void) {
                 ssn = (u32)((int)geom_ssn + b);
                 if (ProbeClose(ssn, gate_syscall_at(&g_Gate, idx))
                     == (NTSTATUS)ST_INVALID_HANDLE) {
-                    /* Legitimate: we explicitly use this probe result to
-                     * establish the base anchor for the all-hooked path.
-                     * own=1 is set here as a diagnostic marker even though
-                     * the stub is hooked; own_ssn holds the probed SSN. */
-                    g_Gate.e[idx].own     = 1;
-                    g_Gate.e[idx].own_ssn = ssn;
+                    /*
+                     * Establish the base from this live probe.  The stub is
+                     * hooked so we have no parsed immediate — do NOT set own=1
+                     * (own is exclusively for stub immediates parsed by
+                     * gate_build).  Set probed=1 to record that this entry's
+                     * SSN was corroborated by a kernel probe.
+                     */
+                    g_Gate.e[idx].probed  = 1;
                     gate_calibrate(&g_Gate, idx, ssn, GATE_BASE_PROBED);
                     TRACE("gate: base calibrated at rank %d (base %lu prov=PROBED delta %d)",
                           idx, (unsigned long)g_Gate.base, b);

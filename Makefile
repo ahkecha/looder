@@ -14,7 +14,7 @@ WIN_SRCS  := src/looder.c src/pe.c src/gate.c src/cmdline.c src/payload.c
 TEST_SRCS := tests/run_tests.c tests/test_pe.c tests/test_cmdline.c \
              tests/test_gate.c src/pe.c src/cmdline.c src/gate.c
 
-.PHONY: all debug trace test clean demo names_enc.h
+.PHONY: all debug trace test gate_dump clean demo names_enc.h
 
 all: looder.exe
 
@@ -52,6 +52,9 @@ test: $(TEST_SRCS)
 	$(CC_HOST) $(CFLAGS_HOST) -Isrc -o tests/run_tests $(TEST_SRCS)
 	./tests/run_tests
 
+gate_dump: tools/gate_dump.c src/gate.c src/pe.c
+	$(CC_HOST) $(CFLAGS_HOST) -Isrc -o tools/gate_dump tools/gate_dump.c src/gate.c src/pe.c
+
 clean:
-	rm -f looder.exe looder_debug.exe looder_trace.exe tests/run_tests src/names_enc.h
+	rm -f looder.exe looder_debug.exe looder_trace.exe tests/run_tests tools/gate_dump src/names_enc.h
 

@@ -904,12 +904,40 @@ static void test_single_anchor_capped_conf(int *pass, int *fail)
     }
 }
 
+/*
+ * T38 (extra): two disagreeing anchors must not produce a usable base.
+ *
+ * With exactly two clean stubs having different implied bases, neither is
+ * a "single uncorroborated anchor" — they actively contradict each other.
+ * base_prov must be GATE_BASE_NONE and all conf must be 0.
+ */
+static void test_two_conflicting_anchors(int *pass, int *fail)
+{
+    int r, i;
+    int forged[12];
+    for (i = 0; i < 12; i++) forged[i] = -1;
+    /* Hook all entries except ranks 1 and 5; give them conflicting bases */
+    /* rank 1 clean: ssn=1 → base=0; rank 5 clean: forged ssn=10 → base=5 */
+    forged[5] = 10;
+    {
+        u32 hmask = (u32)(((1u << 12) - 1) ^ ((1u << 1) | (1u << 5)));
+        build_image_ex(12, 0x20, 0, hmask, 0, forged);
+    }
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "two_conflict gate_build=%d", r);
+    CHECK(g.base_prov == GATE_BASE_NONE,
+          "two_conflict base_prov=%d (expected NONE)", (int)g.base_prov);
+    for (i = 0; i < 12; i++)
+        CHECK(g.e[i].conf == 0,
+              "two_conflict e[%d].conf=%u (expected 0)", i, g.e[i].conf);
+}
+
 /* ================================================================== */
 /* Issue D regression tests — stride ambiguity                        */
 /* ================================================================== */
 
 /*
- * T38: stride ambiguity resolved by anchor votes.
+ * T39: stride ambiguity resolved by anchor votes.
  *
  * Both images have the same RVA layout (12 entries separated by 64 bytes),
  * so they are geometrically identical.  The disambiguation comes from the
@@ -926,20 +954,50 @@ static void test_single_anchor_capped_conf(int *pass, int *fail)
  * This demonstrates that the anchor vote correctly selects the right model
  * even when the RVA pattern alone is geometrically ambiguous.
  */
-static void test_stride_ambiguity_resolved_by_anchors(int *pass, int *fail)
+/*
+ * T38: stride ambiguity detection.
+ *
+ * A delta of 64 bytes is consistent with two interpretations:
+ *   (a) stride=64, no missing slots — SSNs increase by 1 per export.
+ *   (b) stride=32, one missing slot between every export — SSNs increase by 2.
+ *
+ * AnchorGate does NOT attempt to resolve this ambiguity by trying alternative
+ * stride models.  It selects the modal delta (64) as the stride and runs the
+ * anchor-immediate vote.  In case (a) the vote agrees; in case (b) every
+ * anchor votes for a different base, producing no majority and GATE_BASE_NONE.
+ *
+ * This test verifies the fail-closed behavior: ambiguous geometry that cannot
+ * be confirmed by a consistent anchor vote produces no usable SSNs.
+ * It does NOT demonstrate disambiguation between the two interpretations.
+ */
+static void test_stride_ambiguity_detection(int *pass, int *fail)
 {
     int r, i;
 
-    /* Case 1: stride=64, no gaps — SSNs 0,1,...,11 */
+    /* Case 1: stride=64, no gaps — 12 anchors all vote base=0 → CONSENSUS */
     build_image_ex(12, 64, 0, 0, 0, NULL);
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "case1 gate_build returned %d", r);
     CHECK(g.base_prov == GATE_BASE_CONSENSUS,
-          "case1 base_prov=%d (expected CONSENSUS)", g.base_prov);
+          "case1 base_prov=%d (expected CONSENSUS)", (int)g.base_prov);
     CHECK(g.base == 0, "case1 base=%u (expected 0)", g.base);
     check_all("stride_ambig_case1", 12, 0, 0, pass, fail);
 
-    /* Case 2: stride=32, gap before every entry — same RVAs, SSNs 0,2,4,... */
+    /*
+     * Case 2: stride=32, gap before every entry (1..11) — same 64-byte RVA
+     * spacing as case 1.  The modal stride is again 64.  But with stride=64
+     * assumed, every anchor's own_ssn (0,2,4,...) implies a different base
+     * (0, 1-1=0 would be stride=32... actually each entry i has
+     *  own_ssn = 2*i; predicted rank offset = i + i gaps = 2i; cand_base=0 for
+     *  all — wait, let me think again).
+     *
+     * With stride=64 inferred, all gap_before=0.  For entry i:
+     *   predicted rank offset = i + 0 = i
+     *   own_ssn = 2*i (since each pair has one missing slot: ssn = 0 + i + i)
+     *   cand_base = 2i - i = i
+     * So anchor 0→base=0, anchor 1→base=1, anchor 2→base=2 … no majority.
+     * Result: GATE_BASE_NONE, all conf=0.
+     */
     {
         u32 all_gaps = 0;
         for (i = 1; i < 12; i++) all_gaps |= (1u << (unsigned)i);
@@ -947,9 +1005,11 @@ static void test_stride_ambiguity_resolved_by_anchors(int *pass, int *fail)
     }
     r = gate_build((ptr)g_img, &g);
     CHECK(r == 12, "case2 gate_build returned %d", r);
-    /* Each anchor votes for a different base → no majority */
     CHECK(g.base_prov == GATE_BASE_NONE,
-          "case2 base_prov=%d (expected NONE, contradictory votes)", g.base_prov);
+          "case2 base_prov=%d (expected NONE, ambiguous votes)", (int)g.base_prov);
+    for (i = 0; i < 12; i++)
+        CHECK(g.e[i].conf == 0,
+              "case2 e[%d].conf=%u (expected 0, no base)", i, g.e[i].conf);
 }
 
 /* ================================================================== */
@@ -999,5 +1059,6 @@ void run_gate_tests(int *pass, int *fail)
     /* Issue C: single-anchor trust */
     test_single_anchor_capped_conf(pass, fail);
     /* Issue D: stride ambiguity */
-    test_stride_ambiguity_resolved_by_anchors(pass, fail);
+    test_two_conflicting_anchors(pass, fail);
+    test_stride_ambiguity_detection(pass, fail);
 }

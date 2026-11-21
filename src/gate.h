@@ -45,7 +45,7 @@
  *    by the majority vote over anchor immediate values: clean stub SSNs
  *    vote for a consistent model, and the winning base implicitly selects
  *    the correct stride interpretation.  If fewer than
- *    GATE_MIN_ANCHORS_FOR_STRIDE clean anchors agree on a base, the
+ *    GATE_MIN_ANCHORS_FOR_CONSENSUS clean anchors agree on a base, the
  *    geometry is classified as ambiguous (base_prov=GATE_BASE_SINGLE or
  *    GATE_BASE_NONE).
  *
@@ -80,7 +80,11 @@
 
 /* Minimum number of agreeing clean anchors to classify the base as
  * GATE_BASE_CONSENSUS.  Fewer than this yields GATE_BASE_SINGLE. */
-#define GATE_MIN_ANCHORS_FOR_STRIDE 3
+/* Minimum number of unanimously-agreeing anchors required before CONSENSUS
+ * provenance is claimed.  Fewer anchors that all agree yield GATE_BASE_SINGLE;
+ * fewer anchors that disagree yield GATE_BASE_NONE.
+ * Note: this constant controls base-vote provenance, not stride inference. */
+#define GATE_MIN_ANCHORS_FOR_CONSENSUS 3
 
 /*
  * Confidence codes.  These are the only values gate_fill() assigns to e->conf.
