@@ -33,7 +33,9 @@
 
 #define T_MAX_N   20
 #define T_BASE    0x500
-#define IMG_SIZE  0x4000
+/* Large enough for the unrepresentable-gap tests: a delta of ~0x210000 at
+ * stride 32 implies more than 65535 missing slots. */
+#define IMG_SIZE  0x300000
 
 static unsigned char g_img[IMG_SIZE];
 static char          g_names[T_MAX_N][24];
@@ -77,17 +79,14 @@ static void put_stub_at(u32 byte_off, int ssn, int hook)
  *
  * Returns the number of entries, and writes the name strings into g_names.
  */
-static int build_image_ex(int n, u32 stride, u32 gap_mask, u32 hook_mask,
-                           int base_ssn, const int *forged)
+/* Initialise the PE headers, export-directory scaffolding and hook thunk.
+ * The caller fills in NumberOfFunctions/NumberOfNames and the entry arrays. */
+static void init_image(void)
 {
     MY_DOS_HEADER       *dos;
     MY_NT_HEADERS       *nt;
     MY_EXPORT_DIRECTORY *ed;
-    DWORD *fa, *fn_names;
-    u16   *fo;
-    int    i, cum_gaps = 0;
 
-    if (n > T_MAX_N || n < 1) return 0;
     memset(g_img, 0, sizeof(g_img));
 
     /* thunk: xor eax,eax; ret */
@@ -107,11 +106,25 @@ static int build_image_ex(int n, u32 stride, u32 gap_mask, u32 hook_mask,
     nt->OptionalHeader.DataDirectory[MY_DIRECTORY_ENTRY_EXPORT].Size           = 0x100;
 
     ed = (MY_EXPORT_DIRECTORY *)(g_img + 0x1B0);
+    ed->AddressOfFunctions    = 0x1D8;
+    ed->AddressOfNameOrdinals = 0x210;
+    ed->AddressOfNames        = 0x240;
+}
+
+static int build_image_ex(int n, u32 stride, u32 gap_mask, u32 hook_mask,
+                           int base_ssn, const int *forged)
+{
+    MY_EXPORT_DIRECTORY *ed;
+    DWORD *fa, *fn_names;
+    u16   *fo;
+    int    i, cum_gaps = 0;
+
+    if (n > T_MAX_N || n < 1) return 0;
+    init_image();
+
+    ed = (MY_EXPORT_DIRECTORY *)(g_img + 0x1B0);
     ed->NumberOfFunctions    = (DWORD)n;
     ed->NumberOfNames        = (DWORD)n;
-    ed->AddressOfFunctions   = 0x1D8;
-    ed->AddressOfNameOrdinals= 0x210;
-    ed->AddressOfNames       = 0x240;
 
     fa       = (DWORD *)(g_img + 0x1D8);
     fo       = (u16   *)(g_img + 0x210);
@@ -132,6 +145,40 @@ static int build_image_ex(int n, u32 stride, u32 gap_mask, u32 hook_mask,
         put_stub_at(rva, ssn, hooked);
 
         fa[i]       = rva;
+        fo[i]       = (u16)i;
+        fn_names[i] = 0x340 + (DWORD)i * 24;
+        snprintf(g_names[i], sizeof(g_names[i]), "NtFake%02d", i);
+        memcpy(g_img + 0x340 + i * 24, g_names[i], strlen(g_names[i]) + 1);
+    }
+    return n;
+}
+
+/*
+ * Build an image with explicit RVAs.  SSNs are base_ssn + i (no gap model);
+ * this is used only for stride-inference tests where the SSN vote is not
+ * under test.  rvas[] must be ascending and each stub must fit in g_img.
+ */
+static int build_image_rvas(int n, const u32 *rvas, int base_ssn)
+{
+    MY_EXPORT_DIRECTORY *ed;
+    DWORD *fa, *fn_names;
+    u16   *fo;
+    int    i;
+
+    if (n > T_MAX_N || n < 1) return 0;
+    init_image();
+
+    ed = (MY_EXPORT_DIRECTORY *)(g_img + 0x1B0);
+    ed->NumberOfFunctions = (DWORD)n;
+    ed->NumberOfNames     = (DWORD)n;
+
+    fa       = (DWORD *)(g_img + 0x1D8);
+    fo       = (u16   *)(g_img + 0x210);
+    fn_names = (DWORD *)(g_img + 0x240);
+
+    for (i = 0; i < n; i++) {
+        put_stub_at(rvas[i], base_ssn + i, 0);
+        fa[i]       = rvas[i];
         fo[i]       = (u16)i;
         fn_names[i] = 0x340 + (DWORD)i * 24;
         snprintf(g_names[i], sizeof(g_names[i]), "NtFake%02d", i);
@@ -847,6 +894,193 @@ static void test_stride_invalid_produces_no_ssn(int *pass, int *fail)
 }
 
 /* ================================================================== */
+/* Round 4 — stride edge cases and vote denominator                   */
+/* ================================================================== */
+
+/*
+ * T40: an oversized delta that is an exact multiple of the stride is a
+ * valid multi-stride gap.  It must be validated (not silently skipped),
+ * accepted, and represented in gap_before.
+ */
+static void test_stride_oversized_multiple_accepted(int *pass, int *fail)
+{
+    u32 rvas[12];
+    int i, r;
+
+    for (i = 0; i < 5; i++) rvas[i] = 0x500 + (u32)i * 0x20;
+    for (i = 5; i < 12; i++) rvas[i] = 0x105A0 + (u32)(i - 5) * 0x20;
+    /* delta entry 4 -> entry 5 = 0x10020 = 2049 * 32 */
+
+    build_image_rvas(12, rvas, 0);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "oversized_multiple gate_build=%d", r);
+    CHECK(g.have_stride, "oversized_multiple have_stride=0 (expected 1)");
+    CHECK(g.stride == 0x20, "oversized_multiple stride=%u", g.stride);
+    CHECK(g.e[5].gap_before == 2048,
+          "oversized_multiple gap_before[5]=%u (expected 2048)",
+          g.e[5].gap_before);
+    /*
+     * The tail anchors do not account for the 2048-slot gap, so they
+     * contradict the model.  Every anchor now counts in the denominator:
+     * 5 honest vs 7 contradictory -> no majority -> fail closed.
+     */
+    CHECK(g.base_prov == GATE_BASE_NONE,
+          "oversized_multiple base_prov=%d (expected NONE)",
+          (int)g.base_prov);
+}
+
+/*
+ * T41: an oversized delta that is NOT a multiple of the stride is one bad
+ * delta.  One is within GATE_STRIDE_MAX_BAD, so the stride is accepted; the
+ * contradictory tail anchors still force base_prov=NONE.
+ */
+static void test_stride_oversized_nonmultiple_tolerated(int *pass, int *fail)
+{
+    u32 rvas[12];
+    int i, r;
+
+    for (i = 0; i < 5; i++) rvas[i] = 0x500 + (u32)i * 0x20;
+    for (i = 5; i < 12; i++) rvas[i] = 0x105A1 + (u32)(i - 5) * 0x20;
+    /* delta entry 4 -> entry 5 = 0x10021, remainder 1 mod 32 */
+
+    build_image_rvas(12, rvas, 0);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "oversized_nonmultiple gate_build=%d", r);
+    CHECK(g.have_stride, "oversized_nonmultiple have_stride=0 (expected 1)");
+    CHECK(g.stride == 0x20, "oversized_nonmultiple stride=%u", g.stride);
+    CHECK(g.e[5].gap_before == 2048,
+          "oversized_nonmultiple gap_before[5]=%u (expected 2048)",
+          g.e[5].gap_before);
+    CHECK(g.base_prov == GATE_BASE_NONE,
+          "oversized_nonmultiple base_prov=%d (expected NONE)",
+          (int)g.base_prov);
+}
+
+/*
+ * T42: more than GATE_STRIDE_MAX_BAD oversized non-multiple deltas must
+ * reject the stride.  Seven 0x40021-byte deltas (remainder 1 mod 32) exceed
+ * the tolerance of 4.
+ */
+static void test_stride_oversized_nonmultiple_rejected(int *pass, int *fail)
+{
+    u32 rvas[12];
+    int i, r;
+
+    for (i = 0; i < 5; i++) rvas[i] = 0x500 + (u32)i * 0x20;
+    rvas[5]  = 0x405AC;
+    rvas[6]  = 0x805D8;
+    rvas[7]  = 0xC0604;
+    rvas[8]  = 0x100630;
+    rvas[9]  = 0x14065C;
+    rvas[10] = 0x180688;
+    rvas[11] = 0x1C06B4;
+    /* each delta from entry 4 onward is 0x4002C, remainder 12 mod 32;
+     * tol is 8, so these are bad (8 < 12 < 24) */
+
+    build_image_rvas(12, rvas, 0);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "oversized_rejected gate_build=%d", r);
+    CHECK(!g.have_stride,
+          "oversized_rejected have_stride=%u (expected 0)", g.have_stride);
+    for (i = 0; i < r; i++) {
+        CHECK(g.e[i].conf == 0,
+              "oversized_rejected e[%d].conf=%u (expected 0)", i, g.e[i].conf);
+        CHECK(g.e[i].ssn == GATE_BASE_UNKNOWN,
+              "oversized_rejected e[%d].ssn=%u (expected UNKNOWN)",
+              i, g.e[i].ssn);
+    }
+}
+
+/*
+ * T43: a delta that would imply more than 65535 missing slots cannot be
+ * represented in the u16 gap_before field.  The stride must be rejected,
+ * not silently truncated.  0x210000 / 32 = 67584 slots > 65536.
+ */
+static void test_stride_gap_unrepresentable(int *pass, int *fail)
+{
+    u32 rvas[12];
+    int i, r;
+
+    for (i = 0; i < 5; i++) rvas[i] = 0x500 + (u32)i * 0x20;
+    for (i = 5; i < 12; i++) rvas[i] = 0x210500 + (u32)(i - 5) * 0x20;
+
+    build_image_rvas(12, rvas, 0);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "gap_unrepresentable gate_build=%d", r);
+    CHECK(!g.have_stride,
+          "gap_unrepresentable have_stride=%u (expected 0)", g.have_stride);
+}
+
+/*
+ * T44: modal tie.  Five 16-byte deltas and five 32-byte deltas tie for the
+ * mode.  The documented policy is that the smallest delta wins (16).
+ */
+static void test_stride_modal_tie_smallest(int *pass, int *fail)
+{
+    static const u32 rvas[11] = {
+        0x500, 0x510, 0x530, 0x540, 0x560, 0x570,
+        0x590, 0x5A0, 0x5C0, 0x5D0, 0x5F0
+    };
+    int r;
+
+    build_image_rvas(11, rvas, 0);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 11, "modal_tie gate_build=%d", r);
+    CHECK(g.have_stride, "modal_tie have_stride=0 (expected 1)");
+    CHECK(g.stride == 0x10,
+          "modal_tie stride=%u (expected 16: smallest wins)", g.stride);
+}
+
+/*
+ * T45: anchors that imply an impossible (negative) base are contradictory
+ * evidence and must count toward the vote denominator.  Five honest anchors
+ * (base 0) plus seven impossible anchors must yield GATE_BASE_NONE, not a
+ * consensus from the five honest votes alone.
+ */
+static void test_underflow_anchors_count_as_contradiction(int *pass, int *fail)
+{
+    int forged[12];
+    int i, r;
+
+    for (i = 0; i < 12; i++) forged[i] = -1;
+    for (i = 5; i < 12; i++) forged[i] = 0;  /* own_ssn 0 < predicted rank */
+
+    build_image_ex(12, 0x20, 0, 0, 0, forged);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "underflow_contradiction gate_build=%d", r);
+    CHECK(g.base_prov == GATE_BASE_NONE,
+          "underflow_contradiction base_prov=%d (expected NONE)",
+          (int)g.base_prov);
+    for (i = 0; i < 12; i++)
+        CHECK(g.e[i].conf == 0,
+              "underflow_contradiction e[%d].conf=%u (expected 0)",
+              i, g.e[i].conf);
+}
+
+/*
+ * T46: a minority of impossible anchors does not prevent an honest
+ * consensus.  Nine honest anchors outvote three impossible ones; the
+ * reconstructed SSNs must still be correct.
+ */
+static void test_underflow_minority_tolerated(int *pass, int *fail)
+{
+    int forged[12];
+    int i, r;
+
+    for (i = 0; i < 12; i++) forged[i] = -1;
+    for (i = 9; i < 12; i++) forged[i] = 0;
+
+    build_image_ex(12, 0x20, 0, 0, 0, forged);
+    r = gate_build((ptr)g_img, &g);
+    CHECK(r == 12, "underflow_minority gate_build=%d", r);
+    CHECK(g.base_prov == GATE_BASE_CONSENSUS,
+          "underflow_minority base_prov=%d (expected CONSENSUS)",
+          (int)g.base_prov);
+    CHECK(g.base == 0, "underflow_minority base=%u", g.base);
+    check_all("underflow_minority", 12, 0, 0, pass, fail);
+}
+
+/* ================================================================== */
 /* Issue B regression tests — probe semantics                         */
 /* ================================================================== */
 
@@ -1054,6 +1288,14 @@ void run_gate_tests(int *pass, int *fail)
     test_stride_many_bad_deltas(pass, fail);
     test_stride_no_valid_modal(pass, fail);
     test_stride_invalid_produces_no_ssn(pass, fail);
+    /* Round 4: stride edge cases and vote denominator */
+    test_stride_oversized_multiple_accepted(pass, fail);
+    test_stride_oversized_nonmultiple_tolerated(pass, fail);
+    test_stride_oversized_nonmultiple_rejected(pass, fail);
+    test_stride_gap_unrepresentable(pass, fail);
+    test_stride_modal_tie_smallest(pass, fail);
+    test_underflow_anchors_count_as_contradiction(pass, fail);
+    test_underflow_minority_tolerated(pass, fail);
     /* Issue B: probe semantics */
     test_probe_does_not_set_own(pass, fail);
     /* Issue C: single-anchor trust */

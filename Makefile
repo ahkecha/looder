@@ -12,9 +12,10 @@ CFLAGS_HOST  := -O2 -Wall -Wextra -Werror -DTEST_BUILD
 
 WIN_SRCS  := src/looder.c src/pe.c src/gate.c src/cmdline.c src/payload.c
 TEST_SRCS := tests/run_tests.c tests/test_pe.c tests/test_cmdline.c \
-             tests/test_gate.c src/pe.c src/cmdline.c src/gate.c
+             tests/test_gate.c tests/test_pe_map.c \
+             src/pe.c src/cmdline.c src/gate.c tools/pe_map.c
 
-.PHONY: all debug trace test gate_dump clean demo names_enc.h
+.PHONY: all debug trace test test-validator check gate_dump fuzz-map clean demo names_enc.h
 
 all: looder.exe
 
@@ -49,11 +50,29 @@ demo:
 	$(MAKE) all
 
 test: $(TEST_SRCS)
-	$(CC_HOST) $(CFLAGS_HOST) -Isrc -o tests/run_tests $(TEST_SRCS)
+	$(CC_HOST) $(CFLAGS_HOST) -Isrc -Itools -o tests/run_tests $(TEST_SRCS)
 	./tests/run_tests
 
-gate_dump: tools/gate_dump.c src/gate.c src/pe.c
-	$(CC_HOST) $(CFLAGS_HOST) -Isrc -o tools/gate_dump tools/gate_dump.c src/gate.c src/pe.c
+# End-to-end validator test: builds synthetic raw/mapped PE images, corrupts a
+# stub immediate, and checks that tools/validate_corpus.py detects it.
+# Requires Python 3 and pefile.
+test-validator: gate_dump
+	python3 tests/test_validator.py
+
+check: test test-validator
+
+# Sanitizer fuzz harness for the host PE mapper.  FUZZ_INPUT defaults to the
+# validated 26100 image; any raw PE or mapped image can be supplied.
+FUZZ_INPUT ?= /tmp/corpus/ntdll_26100.dll
+fuzz-map:
+	$(CC_HOST) -O1 -g -Wall -Wextra -Werror -DTEST_BUILD \
+	    -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itools \
+	    -o /tmp/fuzz_pe_map tests/fuzz_pe_map.c tools/pe_map.c src/gate.c src/pe.c
+	ASAN_OPTIONS=detect_leaks=1 /tmp/fuzz_pe_map $(FUZZ_INPUT)
+
+gate_dump: tools/gate_dump.c tools/pe_map.c tools/sha256.c src/gate.c src/pe.c
+	$(CC_HOST) $(CFLAGS_HOST) -Isrc -Itools -o tools/gate_dump \
+	    tools/gate_dump.c tools/pe_map.c tools/sha256.c src/gate.c src/pe.c
 
 clean:
 	rm -f looder.exe looder_debug.exe looder_trace.exe tests/run_tests tools/gate_dump src/names_enc.h

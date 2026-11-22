@@ -29,9 +29,12 @@
  *    Each clean stub contributes a candidate base:
  *      candidate = own_ssn - i - sum(gap_before[0..i])
  *    A majority vote over all clean anchors establishes the absolute base.
- *    When all stubs are hooked, gate_calibrate() pins the base from a live
- *    probe result.  Contradictory evidence (split vote) leaves
- *    base_prov=GATE_BASE_NONE and all entries get conf=0.
+ *    Anchors whose immediate cannot imply a valid base (negative or outside
+ *    the vote histogram) still count toward the denominator as contradictory
+ *    evidence; they never silently disappear.  When all stubs are hooked,
+ *    gate_calibrate() pins the base from a live probe result.  Contradictory
+ *    evidence (split vote) leaves base_prov=GATE_BASE_NONE and all entries
+ *    get conf=0.
  *
  * 3. Validation (GateVerify in looder.c):
  *    Each entry used by the loader is independently probed by executing
@@ -41,13 +44,13 @@
  *
  * Stride ambiguity:
  *    RVA delta D is consistent with both stride=D (no missing slots) and
- *    stride=D/k (k-1 missing slots per pair).  This ambiguity is resolved
- *    by the majority vote over anchor immediate values: clean stub SSNs
- *    vote for a consistent model, and the winning base implicitly selects
- *    the correct stride interpretation.  If fewer than
- *    GATE_MIN_ANCHORS_FOR_CONSENSUS clean anchors agree on a base, the
- *    geometry is classified as ambiguous (base_prov=GATE_BASE_SINGLE or
- *    GATE_BASE_NONE).
+ *    stride=D/k (k-1 missing slots per pair).  AnchorGate selects the modal
+ *    delta as the primitive stride and does NOT evaluate alternative stride
+ *    models.  The anchor vote can only reject a model: when the immediates
+ *    contradict the selected geometry, the base vote fails and the table is
+ *    classified as unusable (base_prov=GATE_BASE_NONE, all conf=0).  It does
+ *    not prove that an alternative stride would have been correct.  This is
+ *    fail-closed detection, not general disambiguation.
  *
  * Threat model:
  * - Prefix hooks (overwriting the first 5 bytes of a stub): tolerated.
@@ -78,8 +81,6 @@
 #define GATE_STUB_SCAN    64   /* max bytes from stub start to syscall;ret */
 #define GATE_PROBE_RANGE  32   /* ±range for the all-hooked probe search */
 
-/* Minimum number of agreeing clean anchors to classify the base as
- * GATE_BASE_CONSENSUS.  Fewer than this yields GATE_BASE_SINGLE. */
 /* Minimum number of unanimously-agreeing anchors required before CONSENSUS
  * provenance is claimed.  Fewer anchors that all agree yield GATE_BASE_SINGLE;
  * fewer anchors that disagree yield GATE_BASE_NONE.
@@ -131,7 +132,8 @@ typedef struct {
     u32         rva;
     u32         ssn;         /* model-derived (after gate_fill); GATE_BASE_UNKNOWN if no base */
     u32         own_ssn;     /* from stub immediate; only meaningful when own=1 */
-    u16         gap_before;  /* missing syscall slots before this entry */
+    u16         gap_before;  /* missing slots before this entry; deltas implying
+                              * >65535 slots are rejected, never truncated */
     u8          syscall_off; /* byte offset of `syscall` from stub start */
     u8          own;         /* 1 = stub parses cleanly; own_ssn is from the imm32 */
     u8          conf;        /* see GATE_CONF_* above */

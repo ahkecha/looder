@@ -46,7 +46,8 @@ $ looder.exe --hook-storm --ret               # AnchorGate
 make            # looder.exe      (~38 KB, 0 DLL imports)
 make demo       # rebuild src/payload.c from tools/make_demo.py
 make trace      # looder_trace.exe, direct-syscall logging
-make test       # host unit tests, no Windows required (526)
+make test       # host unit tests, no Windows required (720)
+make test-validator  # synthetic-PE end-to-end validator tests (requires pefile)
 ```
 
 The repo ships with the demo payload compiled in: nine instructions that
@@ -94,10 +95,13 @@ storm check: 490/490 stubs still carry 0xE9
 AnchorGate assigns one of three trust levels to every SSN it uses:
 
 **Reconstructed** (`base_prov=CONSENSUS`, conf ≥ BRACKETED):
-The base was established by a strict majority of clean stub immediates
-(≥ `GATE_MIN_ANCHORS_FOR_STRIDE` agreeing anchors). The SSN is derived from
-geometry and is consistent with multiple independent anchors. This is the
-strongest reconstruction confidence available without live execution.
+The base was established by a strict majority (> half) of all clean-stub
+anchors, with at least `GATE_MIN_ANCHORS_FOR_CONSENSUS` (3) anchors
+participating. Anchors whose immediate cannot imply a valid base are counted
+as contradictory evidence in the denominator; they do not silently disappear.
+The SSN is derived from geometry and is consistent with multiple independent
+anchors. This is the strongest reconstruction confidence available without
+live execution.
 
 **Corroborated** (`base_prov=PROBED` or `SINGLE`, conf ≥ ONE_SIDE):
 Either the base came from a single uncorroborated anchor (all other stubs
@@ -107,10 +111,15 @@ from appearing as fully proven. A matching probe response means the kernel
 returned the expected status for that argument shape, which is consistent
 with the geometric prediction but not cryptographically unique.
 
-**Independently validated** (would require external ground truth):
-Comparing AnchorGate's predictions against pristine on-disk ntdll images
-using `tools/validate_corpus.py`. This is the only fully independent
-check and requires images that have not been modified in memory.
+**Independently validated** (requires external ground truth):
+Comparing AnchorGate's predictions against pristine **raw on-disk** ntdll
+images using `tools/validate_corpus.py`. The validator rebuilds the mapped
+image independently, reads ground-truth SSNs from stub immediates at RVAs,
+and requires the C tool's `mapped_sha256` to match its own reconstruction.
+Feeding an already-mapped image is supported and unit-tested, but a synthetic
+mapped-image test is a mapper/validator test, not corpus validation. The
+corpus result below covers one Windows build; it is not cross-build
+reliability evidence.
 
 The confidence floor (`GATE_CONF_MIN` = 50) is a hard gate: entries below
 it are never used, and the loader exits with `LOADER_EINIT` if any required
@@ -119,14 +128,20 @@ function falls below the floor.
 ## Limitations
 
 - **Stride assumption.** The model requires stubs to be evenly padded.
-  Every shipped build so far pads to 16 or 32 bytes. A build with truly
-  irregular spacing is detected (`have_stride=0`) and rejected: all entries
-  get `conf=0` and `ssn=GATE_BASE_UNKNOWN`.
-- **Stride ambiguity.** An RVA delta of D is geometrically consistent with
-  stride=D (no gaps) or stride=D/k (k−1 gaps per pair). AnchorGate resolves
-  this ambiguity through the anchor vote: if the stub immediates vote for a
-  consistent base, the correct model wins; if they vote for contradictory
-  bases, the geometry is classified as ambiguous and no SSNs are assigned.
+  Observed builds pad to 16 or 32 bytes, but only the 26100 build is present
+  in this repo's corpus; this is not a cross-build guarantee. A build with
+  truly irregular spacing is detected (`have_stride=0`) and rejected: all
+  entries get `conf=0` and `ssn=GATE_BASE_UNKNOWN`.
+- **Stride ambiguity is detected, not resolved.** An RVA delta of D is
+  geometrically consistent with stride=D (no gaps) or stride=D/k (k−1 gaps
+  per pair). AnchorGate selects the modal adjacent delta as the primitive
+  stride and does not evaluate alternative stride models. The anchor vote can
+  reject the selected model when the immediates contradict it
+  (`base_prov=GATE_BASE_NONE`, all `conf=0`), but it does not prove that an
+  alternative stride would have been correct. This is fail-closed detection,
+  not general disambiguation. Every adjacent delta is classified, including
+  deltas larger than the modal histogram; a delta implying more than 65535
+  missing slots is rejected rather than truncated.
 - **Single-anchor trust.** When only one clean stub exists, the base is
   accepted as `GATE_BASE_SINGLE` and all confidence values are capped at
   `GATE_CONF_ONE_SIDE`. The SSNs are usable (above the floor of 50) but
@@ -142,7 +157,7 @@ function falls below the floor.
 - **First SSN not 0.** The all-hooked calibration search is bounded at
   ±`GATE_PROBE_RANGE` (32) from the geometric estimate. If the first
   Nt export is at SSN > 32, the search fails closed rather than guessing.
-  All tested Windows 10/11 builds start at SSN 0.
+  The validated 26100 build starts at SSN 0; other builds are untested here.
 - **Forwarded exports** resolving through `api-ms-win-*` names are not
   followed.
 - **No unwind metadata**: `-nostdlib` emits none that covers loader frames.
@@ -246,30 +261,69 @@ src/
 tools/
   encrypt_shellcode.py   RC4 -> linkable .c
   make_demo.py           assemble the 42-returning demo
+  pe_map.c / pe_map.h    bounded raw-PE -> image-layout mapper (host only)
+  sha256.c / sha256.h    compact SHA-256 for input and mapped-image hashes
+  gate_dump.c            maps the PE, calls unchanged gate_build(), emits JSON
   validate_corpus.py     independent oracle: compare predictions vs on-disk ntdll
 tests/
-  test_pe.c       PE parsing, decoder, stub parser (69 checks)
+  test_pe.c       PE parsing, decoder, stub parser
   test_gate.c     geometry, holes, hook survival, poisoning, stride validity,
-                  probe semantics, single-anchor trust, ambiguity (38 tests)
-  test_cmdline.c  flag parser (20 checks)
+                  oversized deltas, modal ties, vote denominator, probe
+                  semantics, single-anchor trust, ambiguity
+  test_cmdline.c  flag parser
+  test_pe_map.c   raw/mapped/identity layouts, truncation, overflow,
+                  overlapping sections, ambiguity, hash-safe mapping
+  test_validator.py  synthetic-PE validator tests, including deliberate
+                  SSN corruption (not corpus validation)
 ```
 
-`make test` = 526 checks, no Windows needed. CI cross-compiles and asserts the
+`make test` = 720 checks, no Windows needed. `make test-validator` runs the
+end-to-end synthetic-PE validator tests. CI cross-compiles and asserts the
 binary has no import descriptors.
 
 ## Validation
 
-Windows 11 Pro 26100 x64, mingw-w64 build, WinRM-driven:
+### Runtime (Windows 11 Pro 26100 x64, mingw-w64, WinRM-driven)
 
-- clean: `--ret` → 42, `--hook-storm --ret` → 42, `--gate-report` shows 489
-  clean stubs and base 0
-- all 490 stubs hooked: 0 clean stubs, base calibrated by probe (prov=PROBED),
-  8/8 used functions corroborated at the correct SSN, payload → 42,
-  0 entries below floor
+- clean: `--ret` → 42, `--hook-storm --ret` → 42, `--gate-report` shows
+  `490 entries, 489 clean stubs, base 0, 0 below floor`
+- all 490 stubs hooked: no usable anchors remain; base calibrated by probe
+  (prov=PROBED), all 7 probeable used functions corroborated at the predicted
+  SSN, payload → 42. The diagnostic `looder_trace.exe` prints
+  `payload returned rax=2a` and `exit code 42`; its CRT-based process exit code
+  after a hook storm is not meaningful (the production build exits 42).
 - same hook storm with `--gate-stub`: init failure, exit -1
 
-For multi-build validation against pristine ntdll images, see
-`tools/validate_corpus.py`.
+### Raw on-disk corpus validation (corrected mapper and validator)
+
+`tools/gate_dump` now maps a raw on-disk PE into image layout with
+`tools/pe_map.c` before calling the unchanged `gate_build()`. The validator
+reconstructs that image independently, verifies the SHA-256 matches the C
+tool's `mapped_sha256`, and compares by export name and RVA:
+
+```
+make gate_dump
+python3 tools/validate_corpus.py tools/corpus/ntdll_26100.dll --json result.json
+```
+
+Windows 11 Pro 26100 ntdll (`651ac9041af8e6b5ebd331d53163244c0a27d36d1433f0f15cac1f28c5f2e82c`):
+
+| metric | value |
+|---|---|
+| input layout | raw on-disk PE, `SizeOfImage` 0x268000, file 0x2709b8 |
+| mapped-image SHA-256 | `4ecb0110ecf52f319bf26887c7b152ca47f30748eb600516a4dbf1006fa662fa` |
+| C entries | 490 |
+| comparable entries | 489 |
+| correct | 489 (100.0%) |
+| SSN mismatches / total divergences | 0 / 0 |
+| no ground truth | 1 (syscall stub without standard `mov eax, imm32`) |
+| C-only entries | 0 |
+| oracle-only entries | 5 (Nt* names whose RVAs are not syscall stubs) |
+| RVA mismatches | 0 |
+
+This is one build. It demonstrates the corrected mapper/validator on 26100; it
+is **not** evidence of cross-build reliability. Other Windows builds remain
+untested.
 
 ## License
 

@@ -63,65 +63,82 @@ static void sort_by_rva(GATE_ENTRY *a, u32 n)
 /*
  * Compute and validate the primitive stride.
  *
- * Uses the modal delta as the stride candidate.  The modal is computed over
- * deltas in [1, 511]; deltas outside that range are ignored.  Requires at
- * least GATE_MIN_VALID_PAIRS valid pairs before accepting any mode.
+ * The modal adjacent delta in [1, GATE_STRIDE_HIST_MAX-1] is the stride
+ * candidate.  That range covers every observed Windows stride (16 and 32)
+ * and several multiples; larger deltas are multi-stride gaps, not stride
+ * candidates.  Requires at least GATE_MIN_VALID_PAIRS modal-range pairs.
  *
- * On ntdll, Nt* stubs are padded to a fixed stride (16 or 32 bytes on
- * all shipped builds).  Most adjacent pairs have delta == stride (no gap),
- * and pairs spanning a missing syscall have delta == k*stride (k-1 gaps).
- * The mode therefore reliably recovers the primitive stride.
+ * On ntdll, Nt* stubs are padded to a fixed stride (16 or 32 bytes on all
+ * shipped builds).  Most adjacent pairs have delta == stride (no gap), and
+ * pairs spanning a missing syscall have delta == k*stride (k-1 gaps).  The
+ * mode therefore reliably recovers the primitive stride.
  *
- * Validates that all observed deltas are within stride/4 of a multiple.
- * This catches tables with truly irregular spacing while tolerating a small
- * number of outliers (at most GATE_STRIDE_MAX_BAD) caused by unusual
- * non-syscall Nt* entries.
+ * Validation classifies EVERY adjacent delta, including deltas larger than
+ * the histogram range.  A delta is compatible when d % mode is within
+ * mode/4 of zero.  Large multiples (e.g. 0x10020 with stride 32) are valid
+ * gaps; large non-multiples are outliers.  Deltas are never silently
+ * skipped.  Up to GATE_STRIDE_MAX_BAD non-conforming deltas are tolerated
+ * for unusual non-syscall Nt* entries.
+ *
+ * A delta that would imply more than GATE_MAX_GAP_STEPS stride slots is
+ * rejected as unrepresentable (gap_before is u16), rather than truncated.
  *
  * Returns 0 if:
- *   - fewer than GATE_MIN_VALID_PAIRS valid adjacent pairs exist
+ *   - fewer than GATE_MIN_VALID_PAIRS modal-range adjacent pairs exist
  *   - the modal delta is 0 or below GATE_STRIDE_MIN
  *   - more than GATE_STRIDE_MAX_BAD deltas are non-multiples of the mode
+ *   - any delta implies more than 65535 missing slots
  *
- * On a tie for most-common delta, the smallest value wins (most conservative
- * stride interpretation).
+ * On a tie for most-common delta, the smallest value wins.  This is the
+ * conservative choice: it can under-count gaps, and the anchor vote then
+ * refuses a base when the resulting model contradicts the immediates.
  */
+#define GATE_STRIDE_HIST_MAX 512   /* histogram covers deltas 1..511 */
 #define GATE_STRIDE_MIN        8
-#define GATE_STRIDE_MAX     4096
 #define GATE_STRIDE_MAX_BAD    4   /* tolerate this many non-conforming deltas */
-#define GATE_MIN_VALID_PAIRS   3   /* minimum valid adjacent pairs for a reliable mode */
+#define GATE_MIN_VALID_PAIRS   3   /* minimum modal-range pairs for a reliable mode */
+#define GATE_MAX_GAP_STEPS 0x10000u /* gap_before = steps-1 must fit u16 */
 
 static u32 compute_stride(const GATE_ENTRY *a, u32 n)
 {
-    u16 hist[512];
+    u16 hist[GATE_STRIDE_HIST_MAX];
     u32 i, mode, tol, bad = 0, valid_pairs = 0, best_count = 0;
 
     if (n < 2) return 0;
 
-    for (i = 0; i < 512; i++) hist[i] = 0;
+    for (i = 0; i < GATE_STRIDE_HIST_MAX; i++) hist[i] = 0;
     for (i = 0; i + 1 < n; i++) {
         u32 d = a[i + 1].rva - a[i].rva;
-        if (d && d < 512) { hist[d]++; valid_pairs++; }
+        if (d && d < GATE_STRIDE_HIST_MAX) { hist[d]++; valid_pairs++; }
     }
 
     if (valid_pairs < GATE_MIN_VALID_PAIRS) return 0;
 
     /* Find mode; ascending iteration gives smallest delta on tie */
     mode = 0;
-    for (i = 1; i < 512; i++) {
+    for (i = 1; i < GATE_STRIDE_HIST_MAX; i++) {
         if (hist[i] > best_count) { best_count = hist[i]; mode = i; }
     }
 
     if (!mode || mode < GATE_STRIDE_MIN) return 0;
 
-    /* Validate: each delta must be within stride/4 of a multiple */
+    /* Validate every delta, including multi-stride gaps. */
     tol = mode / 4;
     if (!tol) tol = 1;
     for (i = 0; i + 1 < n; i++) {
         u32 d = a[i + 1].rva - a[i].rva;
-        if (d < GATE_STRIDE_MIN || d > GATE_STRIDE_MAX) continue;
+        u64 steps;
+
+        if (!d || d < GATE_STRIDE_MIN) { bad++; continue; }
         {
             u32 rem = d % mode;
             if (rem > tol && rem < mode - tol) bad++;
+        }
+        steps = ((u64)d + mode / 2) / mode;
+        if (steps > GATE_MAX_GAP_STEPS) {
+            GDBG("compute_stride: delta %u implies %llu slots, rejecting\n",
+                 d, (unsigned long long)steps);
+            return 0;
         }
     }
     if (bad > GATE_STRIDE_MAX_BAD) {
@@ -138,11 +155,15 @@ static u32 compute_stride(const GATE_ENTRY *a, u32 n)
  * For each anchor at rank i with cumulative gap sum cum_i:
  *   candidate_base = own_ssn[i] - i - cum_i
  *
- * The histogram covers bases 0..GATE_BASE_HIST-1; anchors implying a base
- * outside that range are skipped (a forged imm32 could produce any value).
+ * The histogram covers bases 0..GATE_BASE_HIST-1.  An anchor whose immediate
+ * cannot imply a valid base (own_ssn < predicted, or candidate >=
+ * GATE_BASE_HIST) is contradictory evidence, not noise: it still counts
+ * toward the denominator but casts no vote.  This makes a table with many
+ * impossible anchors fail closed instead of letting a small honest subset
+ * claim consensus.
  *
  * When total < GATE_MIN_ANCHORS_FOR_CONSENSUS, the base is accepted but marked
- * GATE_BASE_SINGLE (a single uncorroborated anchor).
+ * GATE_BASE_SINGLE only if every anchor agrees.
  *
  * A clear majority is required for GATE_BASE_CONSENSUS: the winning base
  * must have > total/2 votes.  When anchors disagree, base_prov is left
@@ -161,22 +182,23 @@ static int gate_vote_base(GATE *g)
     for (i = 0; i < g->count; i++) {
         cum += g->e[i].gap_before;   /* cum = sum(gap_before[0..i]) */
         if (!g->e[i].own) continue;
+        total++;                     /* every anchor counts, even contradictions */
         {
             u32 predicted = i + cum;  /* i + sum(gap_before[0..i]) */
             u32 cand;
             if (g->e[i].own_ssn < predicted) {
-                /* Forged negative — cannot imply a valid base */
-                GDBG("anchor %u: own_ssn %u < predicted %u, skip\n",
+                /* Impossible base (negative) — contradictory, casts no vote */
+                GDBG("anchor %u: own_ssn %u < predicted %u, contradiction\n",
                      i, g->e[i].own_ssn, predicted);
                 continue;
             }
             cand = g->e[i].own_ssn - predicted;
             if (cand >= GATE_BASE_HIST) {
+                /* Out-of-histogram base — contradictory for this model */
                 GDBG("anchor %u: candidate base %u out of range\n", i, cand);
                 continue;
             }
             hist[cand]++;
-            total++;
         }
     }
 
@@ -343,9 +365,12 @@ int gate_build(ptr mod, GATE *g)
         for (i = 0; i < g->count; i++) {
             if (i == 0) { g->e[i].gap_before = 0; prev = g->e[i].rva; continue; }
             {
-                u32 d     = g->e[i].rva - prev;
-                u32 steps = (d + g->stride / 2) / g->stride;
+                u32 d      = g->e[i].rva - prev;
+                u64 steps  = ((u64)d + g->stride / 2) / g->stride;
                 if (!steps) steps = 1;
+                /* compute_stride() rejects unrepresentable gaps; clamp is
+                 * defensive so a future caller cannot truncate silently. */
+                if (steps > GATE_MAX_GAP_STEPS) steps = GATE_MAX_GAP_STEPS;
                 g->e[i].gap_before = (u16)(steps - 1);
             }
             prev = g->e[i].rva;
