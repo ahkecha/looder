@@ -63,7 +63,7 @@ check: test test-validator
 
 # Sanitizer fuzz harness for the host PE mapper.  FUZZ_INPUT defaults to the
 # validated 26100 image; any raw PE or mapped image can be supplied.
-FUZZ_INPUT ?= /tmp/corpus/ntdll_26100.dll
+FUZZ_INPUT ?= tools/corpus/ntdll_26100.dll
 fuzz-map:
 	$(CC_HOST) -O1 -g -Wall -Wextra -Werror -DTEST_BUILD \
 	    -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Itools \

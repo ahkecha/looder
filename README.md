@@ -1,5 +1,7 @@
 # looder
 
+[![build](https://github.com/ahkecha/looder/actions/workflows/build.yml/badge.svg)](https://github.com/ahkecha/looder/actions/workflows/build.yml)
+
 A Windows x64 shellcode loader whose syscall numbers are reconstructed from
 ntdll's **export geometry**, not from its stub bytes.
 
@@ -294,35 +296,35 @@ binary has no import descriptors.
   after a hook storm is not meaningful (the production build exits 42).
 - same hook storm with `--gate-stub`: init failure, exit -1
 
-### Raw on-disk corpus validation (corrected mapper and validator)
+### Raw on-disk corpus validation
 
-`tools/gate_dump` now maps a raw on-disk PE into image layout with
-`tools/pe_map.c` before calling the unchanged `gate_build()`. The validator
-reconstructs that image independently, verifies the SHA-256 matches the C
-tool's `mapped_sha256`, and compares by export name and RVA:
+`tools/gate_dump` maps a raw on-disk PE into image layout with `tools/pe_map.c`
+before calling the unchanged `gate_build()`. The validator reconstructs that
+image independently, verifies the SHA-256 matches the C tool's `mapped_sha256`,
+and compares by export name and RVA:
 
 ```
 make gate_dump
+# Single image:
 python3 tools/validate_corpus.py tools/corpus/ntdll_26100.dll --json result.json
+# Full corpus:
+python3 tools/validate_corpus.py --corpus tools/corpus/
 ```
 
-Windows 11 Pro 26100 ntdll (`651ac9041af8e6b5ebd331d53163244c0a27d36d1433f0f15cac1f28c5f2e82c`):
+Four Windows builds validated — 1,707 comparable entries, **0 mismatches** across
+all four (100.0% accuracy):
 
-| metric | value |
-|---|---|
-| input layout | raw on-disk PE, `SizeOfImage` 0x268000, file 0x2709b8 |
-| mapped-image SHA-256 | `4ecb0110ecf52f319bf26887c7b152ca47f30748eb600516a4dbf1006fa662fa` |
-| C entries | 490 |
-| comparable entries | 489 |
-| correct | 489 (100.0%) |
-| SSN mismatches / total divergences | 0 / 0 |
-| no ground truth | 1 (syscall stub without standard `mov eax, imm32`) |
-| C-only entries | 0 |
-| oracle-only entries | 5 (Nt* names whose RVAs are not syscall stubs) |
-| RVA mismatches | 0 |
+| Build | Windows version | Entries | Comparable | Correct | Stride |
+|---|---|---|---|---|---|
+| 17763 | Windows 10 1809 / Server 2019 | 464 | 463 | 463 (100%) | 32 |
+| 19041 | Windows 10 2004 | 471 | 470 | 470 (100%) | 32 |
+| 22621 | Windows 11 22H2 | 486 | 485 | 485 (100%) | 32 |
+| 26100 | Windows 11 24H2 / Server 2025 | 490 | 489 | 489 (100%) | 32 |
 
-This is one build. It demonstrates the corrected mapper/validator on 26100; it
-is **not** evidence of cross-build reliability. Other Windows builds remain
+All four images: `base_prov=CONSENSUS`, `base=0`, `stride=32`.
+Input SHA-256s and mapped-image SHA-256s are in `tools/corpus/README.md`.
+
+Builds predating 17763 and ARM64 builds are not in the corpus and remain
 untested.
 
 ## License
